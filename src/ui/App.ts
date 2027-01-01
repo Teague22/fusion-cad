@@ -9,11 +9,13 @@ import {
 import { DocumentStore } from "../document/store";
 import type {
   CadDocument,
+  ExtrudeDirection,
   PlaneId,
   Sketch,
   SketchEntity,
   SketchTool,
   Vec2,
+  Vec3,
   WorkspaceMode,
 } from "../document/types";
 import { featureLabel } from "../features/registry";
@@ -21,9 +23,9 @@ import { downloadBlob, safeFilename } from "../io/download";
 import { parseStl, writeAsciiStl, writeBinaryStl } from "../io/stl";
 import { KernelClient } from "../kernel/client";
 import type { BodyMesh } from "../kernel/protocol";
-import { dist, hitEntity } from "../sketch/geom";
+import { dist, hitEntity, type ClosedProfile } from "../sketch/geom";
 import { defaultRevolveAxis, planeToWorld, PLANES, worldToPlane } from "../sketch/planes";
-import { extractProfiles } from "../sketch/profiles";
+import { extractProfiles, profileAnchor } from "../sketch/profiles";
 import { snapPoint } from "../sketch/snap";
 import { Viewport, type ViewportPointer } from "../viewport/Viewport";
 import { openFormDialog, toast } from "./dialogs";
@@ -57,6 +59,17 @@ export class App {
     startClientX: number;
     startClientY: number;
     plane: PlaneId | null;
+  } | null = null;
+  private extrudeSketchId: string | null = null;
+  private extrudeProfiles: ClosedProfile[] = [];
+  private extrudeProfileIndex: number | null = null;
+  private extrudeHoverIndex: number | null = null;
+  private extrudeDistance = 10;
+  private extrudeDirection: ExtrudeDirection = "normal";
+  private extrudeDrag: {
+    origin: Vec3;
+    startAxis: number;
+    startDistance: number;
   } | null = null;
 
   private readonly root: HTMLElement;
@@ -101,10 +114,23 @@ export class App {
       activeSketch: () => this.activeSketch(),
       sketches: () => this.store.doc.sketches,
       planePointToClient: (u: number, v: number, plane?: PlaneId) => {
-        const sketch = this.activeSketch();
+        const sketch = this.activeSketch() ?? this.extrudeSketch();
         const planeId = plane ?? sketch?.plane;
         if (!planeId) return null;
         return this.viewport.worldToClient(planeToWorld(planeId, { x: u, y: v }));
+      },
+      extrude: () => ({
+        sketchId: this.extrudeSketchId,
+        profileIndex: this.extrudeProfileIndex,
+        profileCount: this.extrudeProfiles.length,
+        distance: this.extrudeDistance,
+        direction: this.extrudeDirection,
+      }),
+      extrudeProfileToClient: (index = 0, offset = 0) => {
+        const sketch = this.extrudeSketch();
+        const profile = this.extrudeProfiles[index];
+        if (!sketch || !profile) return null;
+        return this.viewport.profileClientPoint(sketch.plane, profile, offset);
       },
     };
   }
@@ -143,6 +169,26 @@ export class App {
             <button data-action="fit">Fit</button>
           </div>
           <div class="mode-banner hidden" id="mode-banner"></div>
+          <form class="command-panel hidden" id="extrude-panel">
+            <h2>Extrude</h2>
+            <p class="muted" id="extrude-profile-label">Select a sketch profile face</p>
+            <label class="field">
+              <span>Distance (mm)</span>
+              <input id="extrude-distance" name="distance" type="number" step="0.1" value="10" />
+            </label>
+            <label class="field">
+              <span>Direction</span>
+              <select id="extrude-direction" name="direction">
+                <option value="normal">Normal</option>
+                <option value="reverse">Reverse</option>
+                <option value="symmetric">Symmetric</option>
+              </select>
+            </label>
+            <div class="modal-actions">
+              <button type="button" class="btn ghost" data-action="cancel-extrude">Cancel</button>
+              <button type="submit" class="btn primary">OK</button>
+            </div>
+          </form>
         </main>
         <aside class="inspector">
           <h2>Properties</h2>
@@ -171,7 +217,7 @@ export class App {
       if (target.dataset.view) this.viewport.setView(target.dataset.view as never);
       if (target.dataset.tool) this.setSketchTool(target.dataset.tool as SketchTool);
       if (target.dataset.select) this.selectFeature(target.dataset.select);
-      if (target.dataset.plane) this.startSketchOnPlane(target.dataset.plane as PlaneId);
+      if (target.dataset.plane && this.mode === "model") this.startSketchOnPlane(target.dataset.plane as PlaneId);
     });
 
     const browser = this.root.querySelector(".browser")!;
@@ -201,11 +247,23 @@ export class App {
         event.preventDefault();
         this.saveProject();
       } else if (event.key === "Escape") {
-        this.cancelDraft();
+        if (this.mode === "extrude") this.exitExtrude();
+        else this.cancelDraft();
       } else if (event.key === "Enter" && this.mode === "sketch") {
         this.finishSketch();
+      } else if (event.key === "Enter" && this.mode === "extrude") {
+        event.preventDefault();
+        this.commitExtrude();
       }
     });
+
+    const extrudePanel = this.root.querySelector("#extrude-panel") as HTMLFormElement;
+    extrudePanel.addEventListener("submit", (event) => {
+      event.preventDefault();
+      this.commitExtrude();
+    });
+    extrudePanel.addEventListener("input", () => this.readExtrudePanel());
+    extrudePanel.addEventListener("change", () => this.readExtrudePanel());
 
     const fileInput = this.root.querySelector("#file-open") as HTMLInputElement;
     fileInput.addEventListener("change", async () => {
@@ -214,6 +272,7 @@ export class App {
       if (!file) return;
       try {
         const doc = await readDocumentFile(file);
+        this.exitExtrude();
         this.exitSketch(false);
         this.store.replace(doc, true);
         toast(`Opened ${doc.name}`);
@@ -240,6 +299,7 @@ export class App {
   private async handleAction(action: string): Promise<void> {
     switch (action) {
       case "new":
+        this.exitExtrude();
         this.exitSketch(false);
         this.store.replace(createEmptyDocument(), true);
         break;
@@ -277,7 +337,10 @@ export class App {
         this.exitSketch(true);
         break;
       case "extrude":
-        await this.createExtrude();
+        this.createExtrude();
+        break;
+      case "cancel-extrude":
+        this.exitExtrude();
         break;
       case "revolve":
         await this.createRevolve();
@@ -523,6 +586,22 @@ export class App {
     if (this.mode === "model") {
       this.viewport.setViewportHoveredPlane(pointer.originPlane);
     }
+    if (this.mode === "extrude") {
+      this.extrudeHoverIndex = pointer.extrudeProfile;
+      if (this.extrudeDrag) {
+        const sketch = this.extrudeSketch();
+        if (sketch) {
+          const normal = PLANES[sketch.plane].normal;
+          const axis = this.viewport.axisParameter(this.extrudeDrag.origin, normal);
+          if (axis !== null) {
+            this.applyExtrudeDragDistance(this.extrudeDrag.startDistance + (axis - this.extrudeDrag.startAxis));
+            return;
+          }
+        }
+      }
+      this.syncExtrudePreview();
+      return;
+    }
     const sketchPoint = this.sketchPointFromPointer(pointer);
     this.hover = sketchPoint;
     const coord = this.root.querySelector("#coord-text");
@@ -541,6 +620,23 @@ export class App {
         startClientY: pointer.clientY,
         plane: pointer.originPlane,
       };
+      return;
+    }
+    if (this.mode === "extrude") {
+      const sketch = this.extrudeSketch();
+      if (!sketch) return;
+      if (pointer.extrudeProfile !== null) {
+        this.extrudeProfileIndex = pointer.extrudeProfile;
+        const profile = this.extrudeProfiles[pointer.extrudeProfile];
+        const origin = planeToWorld(sketch.plane, profileAnchor(profile));
+        const startAxis = this.viewport.axisParameter(origin, PLANES[sketch.plane].normal) ?? 0;
+        this.extrudeDrag = {
+          origin,
+          startAxis,
+          startDistance: this.signedExtrudeDistance(),
+        };
+        this.syncExtrudePreview();
+      }
       return;
     }
     if (this.mode !== "sketch") return;
@@ -610,6 +706,11 @@ export class App {
 
   private onPointerUp(pointer: ViewportPointer): void {
     if (pointer.button !== 0) return;
+    if (this.mode === "extrude") {
+      this.extrudeDrag = null;
+      this.syncExtrudePreview();
+      return;
+    }
     if (this.mode === "model") {
       const click = this.modelClick;
       this.modelClick = null;
@@ -778,34 +879,67 @@ export class App {
     return this.store.doc.sketches.at(-1) ?? null;
   }
 
-  private async createExtrude(): Promise<void> {
+  private createExtrude(): void {
     if (this.mode === "sketch") this.finishSketch();
+    if (this.mode === "extrude") this.exitExtrude();
     const sketch = this.latestSketch();
     if (!sketch) {
       toast("Create a sketch with a closed profile first.", "error");
       return;
     }
-    if (extractProfiles(sketch).length === 0) {
+    const profiles = extractProfiles(sketch);
+    if (profiles.length === 0) {
       toast(`${sketch.name} has no closed profile.`, "error");
       return;
     }
-    const result = await openFormDialog("Extrude", [
-      { name: "distance", label: "Distance (mm)", type: "number", value: 10, step: 0.1 },
-      {
-        name: "direction",
-        label: "Direction",
-        type: "select",
-        value: "normal",
-        options: [
-          { value: "normal", label: "Normal" },
-          { value: "reverse", label: "Reverse" },
-          { value: "symmetric", label: "Symmetric" },
-        ],
-      },
-    ], "Extrude");
-    if (!result) return;
-    const distance = Number(result.distance);
-    if (!Number.isFinite(distance) || distance === 0) return;
+    this.mode = "extrude";
+    this.extrudeSketchId = sketch.id;
+    this.extrudeProfiles = profiles;
+    this.extrudeProfileIndex = null;
+    this.extrudeHoverIndex = null;
+    this.extrudeDistance = 10;
+    this.extrudeDirection = "normal";
+    this.extrudeDrag = null;
+    this.viewport.setLeftButtonOrbit(false);
+    this.viewport.enterExtrude(sketch.plane, profiles);
+    this.syncExtrudePreview();
+    this.refreshChrome();
+    this.syncViewport();
+    this.syncExtrudePreview();
+  }
+
+  private exitExtrude(): void {
+    if (this.mode !== "extrude") return;
+    this.mode = "model";
+    this.extrudeSketchId = null;
+    this.extrudeProfiles = [];
+    this.extrudeProfileIndex = null;
+    this.extrudeHoverIndex = null;
+    this.extrudeDrag = null;
+    this.viewport.exitExtrude();
+    this.viewport.setLeftButtonOrbit(true);
+    this.viewport.camera.up.set(0, 0, 1);
+    this.refreshChrome();
+    this.syncViewport();
+  }
+
+  private commitExtrude(): void {
+    if (this.mode !== "extrude") return;
+    this.readExtrudePanel();
+    const sketch = this.extrudeSketch();
+    const profile = this.selectedExtrudeProfile();
+    if (!sketch || !profile) {
+      toast("Select a sketch profile face to extrude.", "error");
+      return;
+    }
+    if (!Number.isFinite(this.extrudeDistance) || this.extrudeDistance === 0) {
+      toast("Enter a non-zero extrusion distance.", "error");
+      return;
+    }
+    const distance = this.extrudeDistance;
+    const direction = this.extrudeDirection;
+    const profileIds = [...profile.sourceIds];
+    this.exitExtrude();
     this.store.commit((doc) => {
       const name = nextName(doc.features.map((f) => f.name), "Extrude");
       const id = createId("ft");
@@ -815,10 +949,83 @@ export class App {
         name,
         sketchId: sketch.id,
         distance,
-        direction: result.direction as "normal" | "reverse" | "symmetric",
+        direction,
+        profileIds,
       });
       this.selectedFeatureId = id;
     });
+  }
+
+  private readExtrudePanel(): void {
+    if (this.mode !== "extrude") return;
+    const distanceInput = this.root.querySelector("#extrude-distance") as HTMLInputElement | null;
+    const directionInput = this.root.querySelector("#extrude-direction") as HTMLSelectElement | null;
+    if (!distanceInput || !directionInput) return;
+    const distance = Number(distanceInput.value);
+    if (Number.isFinite(distance)) this.extrudeDistance = distance;
+    this.extrudeDirection = directionInput.value as ExtrudeDirection;
+    this.syncExtrudePreview();
+  }
+
+  private syncExtrudePreview(): void {
+    const sketch = this.extrudeSketch();
+    if (!sketch || this.mode !== "extrude") return;
+    this.viewport.setExtrudeProfiles(this.extrudeProfiles, this.extrudeProfileIndex, this.extrudeHoverIndex);
+    this.viewport.setExtrudePreview(
+      this.selectedExtrudeProfile(),
+      this.extrudeDistance,
+      this.extrudeDirection,
+    );
+    this.writeExtrudePanel();
+  }
+
+  private writeExtrudePanel(): void {
+    const panel = this.root.querySelector("#extrude-panel");
+    const distanceInput = this.root.querySelector("#extrude-distance") as HTMLInputElement | null;
+    const directionInput = this.root.querySelector("#extrude-direction") as HTMLSelectElement | null;
+    const label = this.root.querySelector("#extrude-profile-label");
+    if (!panel || !distanceInput || !directionInput || !label) return;
+    panel.classList.toggle("hidden", this.mode !== "extrude");
+    if (this.mode !== "extrude") return;
+    if (document.activeElement !== distanceInput) {
+      distanceInput.value = String(Number(this.extrudeDistance.toFixed(2)));
+    }
+    if (document.activeElement !== directionInput) {
+      directionInput.value = this.extrudeDirection;
+    }
+    label.textContent =
+      this.extrudeProfileIndex === null
+        ? "Select a sketch profile face"
+        : `Profile ${this.extrudeProfileIndex + 1} selected · drag the face up or down`;
+  }
+
+  private applyExtrudeDragDistance(signed: number): void {
+    const snapped = Math.round(signed * 10) / 10;
+    if (this.extrudeDirection === "symmetric") {
+      this.extrudeDistance = Math.abs(snapped);
+    } else if (snapped < 0) {
+      this.extrudeDirection = "reverse";
+      this.extrudeDistance = Math.abs(snapped);
+    } else {
+      this.extrudeDirection = "normal";
+      this.extrudeDistance = snapped;
+    }
+    this.syncExtrudePreview();
+  }
+
+  private extrudeSketch(): Sketch | null {
+    return this.store.doc.sketches.find((item) => item.id === this.extrudeSketchId) ?? null;
+  }
+
+  private selectedExtrudeProfile(): ClosedProfile | null {
+    if (this.extrudeProfileIndex === null) return null;
+    return this.extrudeProfiles[this.extrudeProfileIndex] ?? null;
+  }
+
+  private signedExtrudeDistance(): number {
+    if (this.extrudeDirection === "reverse") return -Math.abs(this.extrudeDistance);
+    if (this.extrudeDirection === "symmetric") return Math.abs(this.extrudeDistance);
+    return this.extrudeDistance;
   }
 
   private async createRevolve(): Promise<void> {
@@ -931,6 +1138,10 @@ export class App {
       this.enterSketch(feature.sketchId);
       return;
     }
+    if (this.mode === "extrude") {
+      this.refreshChrome();
+      return;
+    }
     this.refreshChrome();
   }
 
@@ -938,6 +1149,9 @@ export class App {
     autosaveDocument(this.store.doc);
     if (this.mode === "sketch" && this.activeSketchId && !this.activeSketch()) {
       this.exitSketch(false);
+    }
+    if (this.mode === "extrude" && this.extrudeSketchId && !this.extrudeSketch()) {
+      this.exitExtrude();
     }
     this.refreshChrome();
     this.syncViewport();
@@ -978,7 +1192,15 @@ export class App {
     if (nameEl) nameEl.textContent = `${doc.name}${this.store.dirty ? " *" : ""}`;
 
     const tools = this.root.querySelector("#toolbar-tools")!;
-    if (this.mode === "sketch") {
+    if (this.mode === "extrude") {
+      tools.innerHTML = `
+        <div class="tool-group">
+          <span>Extrude</span>
+          <button class="btn primary" data-action="extrude">Extrude</button>
+          <button class="btn" data-action="cancel-extrude">Cancel</button>
+        </div>
+      `;
+    } else if (this.mode === "sketch") {
       tools.innerHTML = `
         <div class="tool-group">
           <span>Sketch</span>
@@ -1029,12 +1251,17 @@ export class App {
       const sketch = this.activeSketch();
       banner.classList.remove("hidden");
       banner.textContent = `${sketch?.name ?? "Sketch"} on ${sketch?.plane ?? ""} · grid ${GRID} mm · drag or click two corners · Enter to finish`;
+    } else if (this.mode === "extrude") {
+      banner.classList.remove("hidden");
+      banner.textContent = "Extrude · select a profile face, then drag up or down · Enter to confirm";
     } else if (this.selectedPlane) {
       banner.classList.remove("hidden");
       banner.textContent = `${this.selectedPlane} plane selected · click a plane to start sketching`;
     } else {
       banner.classList.add("hidden");
     }
+
+    this.writeExtrudePanel();
 
     this.renderBrowser();
     this.renderTimeline();

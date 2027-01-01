@@ -90,6 +90,15 @@ function collectLineLoops(entities: SketchEntity[]): ClosedProfile[] {
   return profiles;
 }
 
+export function profileAnchor(profile: ClosedProfile): Vec2 {
+  if (profile.kind === "circle") return { ...profile.center };
+  const count = profile.points.length || 1;
+  return {
+    x: profile.points.reduce((sum, point) => sum + point.x, 0) / count,
+    y: profile.points.reduce((sum, point) => sum + point.y, 0) / count,
+  };
+}
+
 export function extractProfiles(sketch: Sketch): ClosedProfile[] {
   const profiles: ClosedProfile[] = [];
 

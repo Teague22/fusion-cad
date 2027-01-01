@@ -1,9 +1,10 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
-import type { CadDocument, PlaneId, Sketch, Vec2, Vec3 } from "../document/types";
+import type { CadDocument, ExtrudeDirection, PlaneId, Sketch, Vec2, Vec3 } from "../document/types";
 import type { BodyMesh } from "../kernel/protocol";
-import { rectangleCorners } from "../sketch/geom";
+import { rectangleCorners, type ClosedProfile } from "../sketch/geom";
 import { PLANES, planeToWorld } from "../sketch/planes";
+import { profileAnchor } from "../sketch/profiles";
 
 export type ViewName = "iso" | "front" | "back" | "left" | "right" | "top" | "bottom";
 
@@ -12,6 +13,7 @@ export interface ViewportPointer {
   world: Vec3 | null;
   sketch: Vec2 | null;
   originPlane: PlaneId | null;
+  extrudeProfile: number | null;
   button: number;
   buttons: number;
   shift: boolean;
@@ -40,7 +42,10 @@ export class Viewport {
   private readonly previewGroup = new THREE.Group();
   private readonly helperGroup = new THREE.Group();
   private readonly originPlanesGroup = new THREE.Group();
+  private readonly extrudeGroup = new THREE.Group();
   private readonly originPlanes = new Map<PlaneId, PlaneVisual>();
+  private extrudeActive = false;
+  private extrudePlane: PlaneId | null = null;
   private readonly raycaster = new THREE.Raycaster();
   private sketchPlane: THREE.Plane | null = null;
   private originPlanesVisible = true;
@@ -92,6 +97,7 @@ export class Viewport {
       this.originPlanesGroup,
       this.bodiesGroup,
       this.sketchGroup,
+      this.extrudeGroup,
       this.previewGroup,
     );
 
@@ -218,6 +224,156 @@ export class Viewport {
     this.clearGroup(this.previewGroup);
   }
 
+  enterExtrude(plane: PlaneId, profiles: ClosedProfile[]): void {
+    this.extrudeActive = true;
+    this.extrudePlane = plane;
+    this.setOriginPlanesVisible(false);
+    this.setView("iso");
+    this.setExtrudeProfiles(profiles, null, null);
+  }
+
+  exitExtrude(): void {
+    this.extrudeActive = false;
+    this.extrudePlane = null;
+    this.clearGroup(this.extrudeGroup);
+    this.setOriginPlanesVisible(true);
+  }
+
+  setExtrudeProfiles(
+    profiles: ClosedProfile[],
+    selected: number | null,
+    hovered: number | null,
+  ): void {
+    for (const child of [...this.extrudeGroup.children]) {
+      if (child.userData.profileIndex === undefined) continue;
+      this.extrudeGroup.remove(child);
+      child.traverse((obj) => {
+        const mesh = obj as THREE.Mesh;
+        mesh.geometry?.dispose();
+        const material = mesh.material;
+        if (Array.isArray(material)) material.forEach((item) => item.dispose());
+        else material?.dispose();
+      });
+    }
+    const plane = this.extrudePlane;
+    if (!plane) return;
+    profiles.forEach((profile, index) => {
+      const selectedFace = selected === index;
+      const hoveredFace = hovered === index;
+      const material = new THREE.MeshBasicMaterial({
+        color: selectedFace ? 0x6fe3a1 : hoveredFace ? 0x8fd4f5 : 0x3aa0d8,
+        transparent: true,
+        opacity: selectedFace ? 0.48 : hoveredFace ? 0.36 : 0.24,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      const mesh = new THREE.Mesh(this.profileShapeGeometry(profile), material);
+      mesh.userData.profileIndex = index;
+      this.orientToPlane(mesh, plane);
+      mesh.renderOrder = 3;
+      this.extrudeGroup.add(mesh);
+    });
+  }
+
+  setExtrudePreview(
+    profile: ClosedProfile | null,
+    distance: number,
+    direction: ExtrudeDirection,
+  ): void {
+    const plane = this.extrudePlane;
+    const keep = this.extrudeGroup.children.filter((child) => child.userData.profileIndex !== undefined);
+    for (const child of [...this.extrudeGroup.children]) {
+      if (child.userData.profileIndex === undefined) {
+        this.extrudeGroup.remove(child);
+        child.traverse((obj) => {
+          const mesh = obj as THREE.Mesh;
+          mesh.geometry?.dispose();
+          const material = mesh.material;
+          if (Array.isArray(material)) material.forEach((item) => item.dispose());
+          else material?.dispose();
+        });
+      }
+    }
+    void keep;
+    if (!plane || !profile || Math.abs(distance) < 1e-6) return;
+
+    const signed =
+      direction === "reverse" ? -Math.abs(distance) : direction === "symmetric" ? Math.abs(distance) : distance;
+    const depth = direction === "symmetric" ? Math.abs(distance) : Math.abs(signed);
+    if (depth < 1e-6) return;
+
+    const geometry = new THREE.ExtrudeGeometry(this.profileShape(profile), {
+      depth,
+      bevelEnabled: false,
+    });
+    const material = new THREE.MeshStandardMaterial({
+      color: 0x7ec8e8,
+      transparent: true,
+      opacity: 0.38,
+      metalness: 0.08,
+      roughness: 0.45,
+      side: THREE.DoubleSide,
+    });
+    const mesh = new THREE.Mesh(geometry, material);
+    this.orientToPlane(mesh, plane);
+    const basis = PLANES[plane];
+    const normal = new THREE.Vector3(basis.normal.x, basis.normal.y, basis.normal.z);
+    if (direction === "symmetric") {
+      mesh.position.add(normal.clone().multiplyScalar(-depth / 2));
+    } else if (signed < 0) {
+      mesh.position.add(normal.clone().multiplyScalar(signed));
+    }
+    this.extrudeGroup.add(mesh);
+
+    const anchor = planeToWorld(plane, profileAnchor(profile));
+    const tip = {
+      x: anchor.x + basis.normal.x * signed,
+      y: anchor.y + basis.normal.y * signed,
+      z: anchor.z + basis.normal.z * signed,
+    };
+    const arrowGeom = new THREE.BufferGeometry().setFromPoints([
+      new THREE.Vector3(anchor.x, anchor.y, anchor.z),
+      new THREE.Vector3(tip.x, tip.y, tip.z),
+    ]);
+    this.extrudeGroup.add(
+      new THREE.Line(arrowGeom, new THREE.LineBasicMaterial({ color: 0xf0c14a })),
+    );
+  }
+
+  pickExtrudeProfile(): number | null {
+    const meshes = this.extrudeGroup.children.filter(
+      (child) => child.userData.profileIndex !== undefined,
+    );
+    if (meshes.length === 0) return null;
+    const hits = this.raycaster.intersectObjects(meshes, false);
+    const index = hits[0]?.object.userData.profileIndex;
+    return typeof index === "number" ? index : null;
+  }
+
+  axisParameter(origin: Vec3, normal: Vec3): number | null {
+    const ray = this.raycaster.ray;
+    const axis = new THREE.Vector3(normal.x, normal.y, normal.z).normalize();
+    const w0 = ray.origin.clone().sub(new THREE.Vector3(origin.x, origin.y, origin.z));
+    const a = ray.direction.dot(ray.direction);
+    const b = ray.direction.dot(axis);
+    const c = axis.dot(axis);
+    const d = ray.direction.dot(w0);
+    const e = axis.dot(w0);
+    const denom = a * c - b * b;
+    if (Math.abs(denom) < 1e-8) return null;
+    return (a * e - b * d) / denom;
+  }
+
+  profileClientPoint(plane: PlaneId, profile: ClosedProfile, offset = 0): { x: number; y: number } {
+    const anchor = planeToWorld(plane, profileAnchor(profile));
+    const basis = PLANES[plane];
+    return this.worldToClient({
+      x: anchor.x + basis.normal.x * offset,
+      y: anchor.y + basis.normal.y * offset,
+      z: anchor.z + basis.normal.z * offset,
+    });
+  }
+
   enterSketch(plane: PlaneId): void {
     const basis = PLANES[plane];
     this.sketchPlane = new THREE.Plane(
@@ -291,7 +447,8 @@ export class Viewport {
       ndc,
       world,
       sketch,
-      originPlane: this.sketchPlane ? null : this.pickOriginPlane(),
+      originPlane: this.sketchPlane || this.extrudeActive ? null : this.pickOriginPlane(),
+      extrudeProfile: this.extrudeActive ? this.pickExtrudeProfile() : null,
       button: event.button,
       buttons: event.buttons,
       shift: event.shiftKey,
@@ -399,6 +556,31 @@ export class Viewport {
     const hits = this.raycaster.intersectObjects(meshes, false);
     const plane = hits[0]?.object.userData.planeId;
     return plane === "XY" || plane === "XZ" || plane === "YZ" ? plane : null;
+  }
+
+  private profileShape(profile: ClosedProfile): THREE.Shape {
+    const shape = new THREE.Shape();
+    if (profile.kind === "circle") {
+      shape.absarc(profile.center.x, profile.center.y, profile.radius, 0, Math.PI * 2, false);
+      return shape;
+    }
+    const [first, ...rest] = profile.points;
+    shape.moveTo(first.x, first.y);
+    for (const point of rest) shape.lineTo(point.x, point.y);
+    shape.closePath();
+    return shape;
+  }
+
+  private profileShapeGeometry(profile: ClosedProfile): THREE.ShapeGeometry {
+    return new THREE.ShapeGeometry(this.profileShape(profile));
+  }
+
+  private orientToPlane(object: THREE.Object3D, plane: PlaneId): void {
+    const basis = PLANES[plane];
+    const u = new THREE.Vector3(basis.u.x, basis.u.y, basis.u.z);
+    const v = new THREE.Vector3(basis.v.x, basis.v.y, basis.v.z);
+    const normal = new THREE.Vector3(basis.normal.x, basis.normal.y, basis.normal.z);
+    object.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(u, v, normal));
   }
 
   private refreshOriginPlaneAppearance(): void {
