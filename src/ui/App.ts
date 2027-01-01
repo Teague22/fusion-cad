@@ -26,7 +26,14 @@ import { defaultRevolveAxis, planeToWorld, PLANES, worldToPlane } from "../sketc
 import { extractProfiles } from "../sketch/profiles";
 import { snapPoint } from "../sketch/snap";
 import { Viewport, type ViewportPointer } from "../viewport/Viewport";
+import {
+  commandIcon,
+  commandTitle,
+  groupsForMode,
+  SHORTCUT_HELP,
+} from "./commands";
 import { openFormDialog, toast } from "./dialogs";
+import { ICONS } from "./icons";
 
 const GRID = 5;
 
@@ -41,10 +48,14 @@ export class App {
   private sketchTool: SketchTool = "select";
   private activeSketchId: string | null = null;
   private selectedFeatureId: string | null = null;
+  private selectedSketchEntityId: string | null = null;
+  private hoverFeatureId: string | null = null;
+  private collapsedBrowser = new Set<string>();
   private draftPoints: Vec2[] = [];
   private lineChainStart: Vec2 | null = null;
   private hover: Vec2 | null = null;
   private rebuildToken = 0;
+  private pointerDown: { x: number; y: number; button: number } | null = null;
 
   private readonly root: HTMLElement;
 
@@ -80,6 +91,10 @@ export class App {
       bodies: () => this.bodies.length,
       bodyNames: () => this.bodies.map((body) => body.name),
       bodyKinds: () => this.bodies.map((body) => body.kind),
+      selectedFeatureId: () => this.selectedFeatureId,
+      selectedSketchEntityId: () => this.selectedSketchEntityId,
+      mode: () => this.mode,
+      sketchTool: () => this.sketchTool,
       planePointToClient: (u: number, v: number) => {
         const sketch = this.activeSketch();
         if (!sketch) return null;
@@ -92,21 +107,28 @@ export class App {
     this.root.innerHTML = `
       <div class="shell">
         <header class="toolbar">
-          <div class="brand">
-            <span class="logo">FC</span>
-            <div>
-              <strong>Fusion CAD</strong>
-              <small id="doc-name">Untitled</small>
+          <div class="toolbar-top">
+            <div class="brand">
+              <span class="logo">FC</span>
+              <div>
+                <strong>Fusion CAD</strong>
+                <small id="doc-name">Untitled</small>
+              </div>
+            </div>
+            <div class="workspace-tabs" id="workspace-tabs"></div>
+            <div class="toolbar-end">
+              <button class="cmd compact" data-action="toggle-shortcuts" title="Keyboard shortcuts (?)">
+                ${ICONS.dimension}
+                <span>Shortcuts</span>
+              </button>
             </div>
           </div>
           <div class="tool-groups" id="toolbar-tools"></div>
-          <div class="toolbar-end">
-            <button class="btn" data-action="undo" title="Undo (Ctrl+Z)">Undo</button>
-            <button class="btn" data-action="redo" title="Redo (Ctrl+Y)">Redo</button>
-          </div>
         </header>
         <aside class="browser">
-          <h2>Browser</h2>
+          <div class="panel-head">
+            <h2>Browser</h2>
+          </div>
           <div id="browser-tree"></div>
         </aside>
         <main class="viewport-wrap">
@@ -124,18 +146,25 @@ export class App {
           <div class="mode-banner hidden" id="mode-banner"></div>
         </main>
         <aside class="inspector">
-          <h2>Properties</h2>
+          <div class="panel-head">
+            <h2>Properties</h2>
+          </div>
           <div id="inspector-body"></div>
         </aside>
         <footer class="timeline">
-          <h2>Timeline</h2>
+          <div class="panel-head timeline-head">
+            <h2>Timeline</h2>
+            <span class="muted" id="timeline-count"></span>
+          </div>
           <div id="timeline-track"></div>
         </footer>
         <div class="statusbar">
           <span id="status-text">Starting…</span>
+          <span id="selection-text">No selection</span>
           <span id="coord-text">X 0.00  Y 0.00</span>
           <span>mm</span>
         </div>
+        <div class="shortcut-panel hidden" id="shortcut-panel"></div>
         <input id="file-open" type="file" accept=".json,.fusioncad.json,application/json" hidden />
         <input id="file-stl" type="file" accept=".stl,model/stl,application/sla" hidden />
       </div>
@@ -144,31 +173,21 @@ export class App {
 
   private bindChrome(): void {
     this.root.addEventListener("click", (event) => {
-      const target = (event.target as HTMLElement).closest("[data-action], [data-view], [data-tool], [data-select]") as HTMLElement | null;
+      const target = (event.target as HTMLElement).closest(
+        "[data-action], [data-view], [data-tool], [data-select], [data-toggle]",
+      ) as HTMLElement | null;
       if (!target) return;
+      if (target.dataset.toggle) {
+        this.toggleBrowserSection(target.dataset.toggle);
+        return;
+      }
       if (target.dataset.action) void this.handleAction(target.dataset.action);
       if (target.dataset.view) this.viewport.setView(target.dataset.view as never);
       if (target.dataset.tool) this.setSketchTool(target.dataset.tool as SketchTool);
       if (target.dataset.select) this.selectFeature(target.dataset.select);
     });
 
-    window.addEventListener("keydown", (event) => {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z") {
-        event.preventDefault();
-        if (event.shiftKey) this.store.redo();
-        else this.store.undo();
-      } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "y") {
-        event.preventDefault();
-        this.store.redo();
-      } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
-        event.preventDefault();
-        this.saveProject();
-      } else if (event.key === "Escape") {
-        this.cancelDraft();
-      } else if (event.key === "Enter" && this.mode === "sketch") {
-        this.finishSketch();
-      }
-    });
+    window.addEventListener("keydown", (event) => this.onKeyDown(event));
 
     const fileInput = this.root.querySelector("#file-open") as HTMLInputElement;
     fileInput.addEventListener("change", async () => {
@@ -197,7 +216,162 @@ export class App {
   private bindViewport(): void {
     this.viewport.onPointerDown = (pointer) => this.onPointerDown(pointer);
     this.viewport.onPointerMove = (pointer) => this.onPointerMove(pointer);
-    this.viewport.onPointerUp = () => undefined;
+    this.viewport.onPointerUp = (pointer) => this.onPointerUp(pointer);
+  }
+
+  private onKeyDown(event: KeyboardEvent): void {
+    if (this.isTypingTarget(event.target) || document.querySelector(".modal-overlay")) return;
+
+    const key = event.key;
+    const lower = key.toLowerCase();
+    const mod = event.ctrlKey || event.metaKey;
+
+    if (mod && lower === "z") {
+      event.preventDefault();
+      if (event.shiftKey) this.store.redo();
+      else this.store.undo();
+      return;
+    }
+    if (mod && lower === "y") {
+      event.preventDefault();
+      this.store.redo();
+      return;
+    }
+    if (mod && lower === "s") {
+      event.preventDefault();
+      this.saveProject();
+      return;
+    }
+    if (mod && lower === "n") {
+      event.preventDefault();
+      void this.handleAction("new");
+      return;
+    }
+    if (mod && lower === "o") {
+      event.preventDefault();
+      void this.handleAction("open");
+      return;
+    }
+    if (mod && lower === "i" && this.mode === "model") {
+      event.preventDefault();
+      void this.handleAction("import-stl");
+      return;
+    }
+    if (mod && lower === "e") {
+      event.preventDefault();
+      void this.handleAction(event.shiftKey ? "export-step" : "export-stl");
+      return;
+    }
+    if (key === "?" || (event.shiftKey && key === "/")) {
+      event.preventDefault();
+      this.toggleShortcutPanel();
+      return;
+    }
+    if (key === "Escape") {
+      this.handleEscape();
+      return;
+    }
+    if (key === "Enter" && this.mode === "sketch") {
+      this.finishSketch();
+      return;
+    }
+    if ((key === "Delete" || key === "Backspace") && this.mode === "model") {
+      event.preventDefault();
+      this.deleteSelected();
+      return;
+    }
+    if (mod || event.altKey) return;
+
+    if (lower === "f") {
+      this.viewport.fit();
+      return;
+    }
+
+    if (this.mode === "sketch") {
+      const tools: Record<string, SketchTool> = {
+        v: "select",
+        l: "line",
+        r: "rectangle",
+        c: "circle",
+        d: "dimension",
+      };
+      const tool = tools[lower];
+      if (tool) {
+        event.preventDefault();
+        this.setSketchTool(tool);
+      }
+      return;
+    }
+
+    const actions: Record<string, string> = {
+      s: "create-sketch",
+      e: "extrude",
+      r: "revolve",
+      b: "box",
+      c: "cylinder",
+      o: "sphere",
+    };
+    const action = actions[lower];
+    if (action) {
+      event.preventDefault();
+      void this.handleAction(action);
+    }
+  }
+
+  private isTypingTarget(target: EventTarget | null): boolean {
+    if (!(target instanceof HTMLElement)) return false;
+    const tag = target.tagName;
+    return tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA" || target.isContentEditable;
+  }
+
+  private handleEscape(): void {
+    const panel = this.root.querySelector("#shortcut-panel");
+    if (panel && !panel.classList.contains("hidden")) {
+      panel.classList.add("hidden");
+      return;
+    }
+    this.cancelDraft();
+    this.selectedSketchEntityId = null;
+    if (this.mode === "sketch" && this.sketchTool !== "select") {
+      this.setSketchTool("select");
+      return;
+    }
+    if (this.mode === "model" && this.selectedFeatureId) {
+      this.selectedFeatureId = null;
+      this.refreshChrome();
+    }
+  }
+
+  private toggleShortcutPanel(): void {
+    const panel = this.root.querySelector("#shortcut-panel");
+    if (!panel) return;
+    if (!panel.classList.contains("hidden")) {
+      panel.classList.add("hidden");
+      return;
+    }
+    panel.innerHTML = `
+      <div class="shortcut-card">
+        <div class="panel-head">
+          <h2>Keyboard shortcuts</h2>
+          <button class="btn ghost" data-action="toggle-shortcuts">Close</button>
+        </div>
+        <table>
+          <thead><tr><th>Keys</th><th>Command</th><th>Where</th></tr></thead>
+          <tbody>
+            ${SHORTCUT_HELP.map(
+              (row) => `<tr><td><kbd>${row.keys}</kbd></td><td>${row.action}</td><td>${row.scope}</td></tr>`,
+            ).join("")}
+          </tbody>
+        </table>
+      </div>
+    `;
+    panel.classList.remove("hidden");
+  }
+
+  private toggleBrowserSection(id: string): void {
+    if (this.collapsedBrowser.has(id)) this.collapsedBrowser.delete(id);
+    else this.collapsedBrowser.add(id);
+    this.renderBrowser();
   }
 
   private async handleAction(action: string): Promise<void> {
@@ -229,6 +403,9 @@ export class App {
         break;
       case "fit":
         this.viewport.fit();
+        break;
+      case "toggle-shortcuts":
+        this.toggleShortcutPanel();
         break;
       case "create-sketch":
         await this.createSketch();
@@ -410,6 +587,7 @@ export class App {
     this.activeSketchId = sketchId;
     this.sketchTool = "line";
     this.selectedFeatureId = this.store.doc.features.find((f) => f.type === "sketch" && f.sketchId === sketchId)?.id ?? null;
+    this.selectedSketchEntityId = null;
     this.draftPoints = [];
     this.lineChainStart = null;
     this.viewport.enterSketch(sketch.plane);
@@ -433,6 +611,7 @@ export class App {
     }
     this.mode = "model";
     this.activeSketchId = null;
+    this.selectedSketchEntityId = null;
     this.draftPoints = [];
     this.lineChainStart = null;
     this.viewport.exitSketch();
@@ -448,6 +627,7 @@ export class App {
     this.sketchTool = tool;
     this.draftPoints = [];
     this.lineChainStart = null;
+    if (tool !== "select") this.selectedSketchEntityId = null;
     this.viewport.clearPreview();
     this.refreshChrome();
   }
@@ -467,15 +647,26 @@ export class App {
       else if (pointer.world) coord.textContent = `X ${pointer.world.x.toFixed(2)}  Y ${pointer.world.y.toFixed(2)}  Z ${pointer.world.z.toFixed(2)}`;
     }
     this.updatePreview();
+    if (this.mode === "model") {
+      const featureId = this.viewport.pickBody(pointer.clientX, pointer.clientY);
+      if (featureId !== this.hoverFeatureId) {
+        this.hoverFeatureId = featureId;
+        this.syncSelectionHighlight();
+      }
+    }
   }
 
   private onPointerDown(pointer: ViewportPointer): void {
+    this.pointerDown = { x: pointer.clientX, y: pointer.clientY, button: pointer.button };
     if (this.mode !== "sketch" || pointer.button !== 0) return;
     const sketch = this.activeSketch();
     const point = this.sketchPointFromPointer(pointer);
     if (!sketch || !point) return;
 
     if (this.sketchTool === "select") {
+      const entity = hitEntity(sketch, point, this.viewport.worldTolerance(10));
+      this.selectedSketchEntityId = entity?.id ?? null;
+      this.refreshChrome();
       return;
     }
 
@@ -537,6 +728,20 @@ export class App {
         this.draftPoints = [];
       }
       this.updatePreview();
+    }
+  }
+
+  private onPointerUp(pointer: ViewportPointer): void {
+    const start = this.pointerDown;
+    this.pointerDown = null;
+    if (!start || start.button !== 0 || this.mode !== "model") return;
+    const moved = Math.hypot(pointer.clientX - start.x, pointer.clientY - start.y);
+    if (moved > 4) return;
+    const featureId = this.viewport.pickBody(pointer.clientX, pointer.clientY);
+    if (featureId) this.selectFeature(featureId, false);
+    else {
+      this.selectedFeatureId = null;
+      this.refreshChrome();
     }
   }
 
@@ -814,12 +1019,14 @@ export class App {
       }
     });
     this.selectedFeatureId = null;
+    this.selectedSketchEntityId = null;
   }
 
-  private selectFeature(id: string): void {
+  private selectFeature(id: string, enterSketchOnSelect = true): void {
     this.selectedFeatureId = id;
+    this.selectedSketchEntityId = null;
     const feature = this.store.doc.features.find((item) => item.id === id);
-    if (feature?.type === "sketch" && this.mode === "model") {
+    if (enterSketchOnSelect && feature?.type === "sketch" && this.mode === "model") {
       this.enterSketch(feature.sketchId);
       return;
     }
@@ -859,6 +1066,21 @@ export class App {
   private syncViewport(): void {
     this.viewport.setDocumentSketches(this.store.doc, this.activeSketchId);
     this.viewport.setBodies(this.bodies);
+    this.syncSelectionHighlight();
+  }
+
+  private syncSelectionHighlight(): void {
+    const feature = this.store.doc.features.find((item) => item.id === this.selectedFeatureId);
+    const sketchId =
+      feature?.type === "sketch"
+        ? feature.sketchId
+        : this.activeSketchId;
+    this.viewport.setHighlight({
+      featureId: feature && feature.type !== "sketch" ? feature.id : null,
+      sketchId,
+      entityId: this.selectedSketchEntityId,
+      hoverFeatureId: this.hoverFeatureId,
+    });
   }
 
   private refreshChrome(): void {
@@ -866,65 +1088,69 @@ export class App {
     const nameEl = this.root.querySelector("#doc-name");
     if (nameEl) nameEl.textContent = `${doc.name}${this.store.dirty ? " *" : ""}`;
 
-    const tools = this.root.querySelector("#toolbar-tools")!;
-    if (this.mode === "sketch") {
-      tools.innerHTML = `
-        <div class="tool-group">
-          <span>Sketch</span>
-          <button class="btn ${this.sketchTool === "select" ? "active" : ""}" data-tool="select">Select</button>
-          <button class="btn ${this.sketchTool === "line" ? "active" : ""}" data-tool="line">Line</button>
-          <button class="btn ${this.sketchTool === "rectangle" ? "active" : ""}" data-tool="rectangle">Rectangle</button>
-          <button class="btn ${this.sketchTool === "circle" ? "active" : ""}" data-tool="circle">Circle</button>
-          <button class="btn ${this.sketchTool === "dimension" ? "active" : ""}" data-tool="dimension">Dimension</button>
-        </div>
-        <div class="tool-group">
-          <button class="btn primary" data-action="finish-sketch">Finish Sketch</button>
-          <button class="btn" data-action="cancel-sketch">Cancel</button>
-        </div>
-      `;
-    } else {
-      tools.innerHTML = `
-        <div class="tool-group">
-          <span>File</span>
-          <button class="btn" data-action="new">New</button>
-          <button class="btn" data-action="open">Open</button>
-          <button class="btn" data-action="save">Save</button>
-          <button class="btn" data-action="import-stl">Import STL</button>
-          <button class="btn" data-action="export-stl">Export STL</button>
-          <button class="btn" data-action="export-step">Export STEP</button>
-        </div>
-        <div class="tool-group">
-          <span>Sketch</span>
-          <button class="btn" data-action="create-sketch">Create Sketch</button>
-        </div>
-        <div class="tool-group">
-          <span>Solid</span>
-          <button class="btn" data-action="extrude">Extrude</button>
-          <button class="btn" data-action="revolve">Revolve</button>
-          <button class="btn" data-action="box">Box</button>
-          <button class="btn" data-action="cylinder">Cylinder</button>
-          <button class="btn" data-action="sphere">Sphere</button>
-        </div>
-      `;
+    const tabs = this.root.querySelector("#workspace-tabs");
+    if (tabs) {
+      tabs.innerHTML =
+        this.mode === "sketch"
+          ? `<span class="tab">Design</span><span class="tab active">Sketch</span>`
+          : `<span class="tab active">Design</span>`;
     }
 
-    const undoBtn = this.root.querySelector('[data-action="undo"]') as HTMLButtonElement;
-    const redoBtn = this.root.querySelector('[data-action="redo"]') as HTMLButtonElement;
-    undoBtn.disabled = !this.store.canUndo();
-    redoBtn.disabled = !this.store.canRedo();
+    const tools = this.root.querySelector("#toolbar-tools")!;
+    tools.innerHTML = groupsForMode(this.mode)
+      .map((group) => {
+        const buttons = group.commands
+          .map((command) => {
+            const active = command.tool && command.tool === this.sketchTool ? "active" : "";
+            const primary = command.primary ? "primary" : "";
+            const attrs = command.tool
+              ? `data-tool="${command.tool}"`
+              : `data-action="${command.action}"`;
+            return `<button class="cmd ${active} ${primary}" ${attrs} title="${commandTitle(command)}">
+              ${commandIcon(command)}
+              <span>${command.label}</span>
+            </button>`;
+          })
+          .join("");
+        return `<div class="tool-group" data-group="${group.id}">
+          <div class="tool-row">${buttons}</div>
+          <span class="group-label">${group.label}</span>
+        </div>`;
+      })
+      .join("");
+
+    const undoBtn = this.root.querySelector('[data-action="undo"]') as HTMLButtonElement | null;
+    const redoBtn = this.root.querySelector('[data-action="redo"]') as HTMLButtonElement | null;
+    const deleteBtn = this.root.querySelector('[data-action="delete-selected"]') as HTMLButtonElement | null;
+    if (undoBtn) undoBtn.disabled = !this.store.canUndo();
+    if (redoBtn) redoBtn.disabled = !this.store.canRedo();
+    if (deleteBtn) deleteBtn.disabled = !this.selectedFeatureId;
 
     const banner = this.root.querySelector("#mode-banner")!;
     if (this.mode === "sketch") {
       const sketch = this.activeSketch();
       banner.classList.remove("hidden");
-      banner.textContent = `${sketch?.name ?? "Sketch"} on ${sketch?.plane ?? ""} · grid ${GRID} mm · Enter to finish`;
+      banner.textContent = `${sketch?.name ?? "Sketch"} on ${sketch?.plane ?? ""} · ${this.sketchTool} · grid ${GRID} mm · Enter to finish`;
     } else {
       banner.classList.add("hidden");
     }
 
+    const selection = this.root.querySelector("#selection-text");
+    if (selection) selection.textContent = this.selectionLabel();
+
     this.renderBrowser();
     this.renderTimeline();
     this.renderInspector();
+    this.syncSelectionHighlight();
+  }
+
+  private selectionLabel(): string {
+    if (this.selectedSketchEntityId && this.activeSketch()) {
+      const entity = this.activeSketch()?.entities.find((item) => item.id === this.selectedSketchEntityId);
+      return entity ? `Selected ${entity.type}` : "No selection";
+    }
+    const feature = this.store.doc.features.find((item) => item.id === this.selectedFeatureId);
+    return feature ? `Selected ${feature.name}` : "No selection";
   }
 
   private renderBrowser(): void {
@@ -933,47 +1159,93 @@ export class App {
     const sketches = doc.sketches
       .map((sketch) => {
         const feature = doc.features.find((item) => item.type === "sketch" && item.sketchId === sketch.id);
-        return `<button class="tree-item ${feature?.id === this.selectedFeatureId ? "selected" : ""}" data-select="${feature?.id ?? ""}">${sketch.name} <small>${sketch.plane}</small></button>`;
+        const selected = feature?.id === this.selectedFeatureId ? "selected" : "";
+        return `<button class="tree-item ${selected}" data-select="${feature?.id ?? ""}">
+          <span class="tree-icon">${ICONS.sketch}</span>
+          <span class="tree-label">${sketch.name}</span>
+          <small>${sketch.plane}</small>
+        </button>`;
       })
       .join("");
     const bodies = this.bodies
       .map((body) => {
         const feature = doc.features.find((item) => item.id === body.featureId);
         const selected = feature?.id === this.selectedFeatureId ? "selected" : "";
-        const suffix = body.kind === "mesh" ? " <small>mesh</small>" : "";
-        return `<button class="tree-item ${selected}" data-select="${feature?.id ?? ""}">${body.name}${suffix}</button>`;
+        const icon = body.kind === "mesh" ? ICONS.mesh : ICONS.body;
+        const suffix = body.kind === "mesh" ? "mesh" : "solid";
+        return `<button class="tree-item ${selected}" data-select="${feature?.id ?? ""}">
+          <span class="tree-icon">${icon}</span>
+          <span class="tree-label">${body.name}</span>
+          <small>${suffix}</small>
+        </button>`;
       })
-      .join("") || `<div class="muted">No bodies yet</div>`;
+      .join("") || `<div class="tree-empty">No bodies yet</div>`;
+
     tree.innerHTML = `
-      <div class="tree-section">
-        <h3>Origin</h3>
-        <div class="tree-item static">XY Plane</div>
-        <div class="tree-item static">XZ Plane</div>
-        <div class="tree-item static">YZ Plane</div>
+      <div class="tree-root">
+        <span class="tree-icon">${ICONS.body}</span>
+        <strong>${doc.name}</strong>
       </div>
-      <div class="tree-section">
-        <h3>Sketches</h3>
-        ${sketches || `<div class="muted">None</div>`}
-      </div>
-      <div class="tree-section">
-        <h3>Bodies</h3>
-        ${bodies}
+      ${this.browserSection(
+        "origin",
+        "Origin",
+        ICONS.origin,
+        `
+          <div class="tree-item static"><span class="tree-icon">${ICONS.plane}</span><span class="tree-label">XY Plane</span></div>
+          <div class="tree-item static"><span class="tree-icon">${ICONS.plane}</span><span class="tree-label">XZ Plane</span></div>
+          <div class="tree-item static"><span class="tree-icon">${ICONS.plane}</span><span class="tree-label">YZ Plane</span></div>
+        `,
+      )}
+      ${this.browserSection("sketches", "Sketches", ICONS.sketch, sketches || `<div class="tree-empty">None</div>`)}
+      ${this.browserSection("bodies", "Bodies", ICONS.body, bodies)}
+    `;
+  }
+
+  private browserSection(id: string, title: string, icon: string, body: string): string {
+    const collapsed = this.collapsedBrowser.has(id);
+    return `
+      <div class="tree-section ${collapsed ? "collapsed" : ""}">
+        <button class="tree-folder" data-toggle="${id}">
+          <span class="chevron">${ICONS.chevron}</span>
+          <span class="tree-icon">${icon}</span>
+          <span>${title}</span>
+        </button>
+        <div class="tree-children">${body}</div>
       </div>
     `;
   }
 
   private renderTimeline(): void {
     const track = this.root.querySelector("#timeline-track")!;
-    const items = this.store.doc.features
+    const count = this.root.querySelector("#timeline-count");
+    const features = this.store.doc.features;
+    if (count) count.textContent = features.length ? `${features.length} features` : "";
+    const items = features
       .map((feature, index) => {
-        return `<button class="timeline-item ${feature.id === this.selectedFeatureId ? "selected" : ""}" data-select="${feature.id}">
-          <span class="idx">${index + 1}</span>
-          <span>${feature.name}</span>
-          <small>${featureLabel(feature)}</small>
+        const icon =
+          feature.type === "sketch"
+            ? ICONS.sketch
+            : feature.type === "extrude"
+              ? ICONS.extrude
+              : feature.type === "revolve"
+                ? ICONS.revolve
+                : feature.type === "box"
+                  ? ICONS.box
+                  : feature.type === "cylinder"
+                    ? ICONS.cylinder
+                    : feature.type === "sphere"
+                      ? ICONS.sphere
+                      : ICONS.mesh;
+        return `<button class="timeline-item ${feature.id === this.selectedFeatureId ? "selected" : ""}" data-select="${feature.id}" title="${feature.name} · ${featureLabel(feature)}">
+          <span class="timeline-icon">${icon}</span>
+          <span class="timeline-name">${feature.name}</span>
+          <small>${index + 1}</small>
         </button>`;
       })
       .join("");
-    track.innerHTML = items || `<div class="muted">Feature history is empty. Create a sketch to begin.</div>`;
+    track.innerHTML = items
+      ? `${items}<span class="timeline-end" title="End of timeline"></span>`
+      : `<div class="tree-empty">Feature history is empty. Create a sketch to begin.</div>`;
   }
 
   private renderInspector(): void {
