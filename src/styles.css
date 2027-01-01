@@ -118,13 +118,14 @@ button, input, select { font: inherit; }
 }
 .command-panel {
   position: absolute; top: 88px; right: 12px; z-index: 5;
-  width: 220px; background: rgba(22, 30, 38, 0.94);
+  width: 240px; background: rgba(22, 30, 38, 0.94);
   border: 1px solid var(--line); border-radius: 10px;
   padding: 12px; box-shadow: var(--shadow);
 }
 .command-panel h2 { margin: 0 0 8px; font-size: 15px; }
-.command-panel .muted { margin: 0 0 10px; }
+.command-panel .muted { margin: 0 0 10px; min-height: 32px; }
 .command-panel .field { margin-bottom: 8px; }
+.command-panel .field input, .command-panel .field select { width: 100%; }
 .command-panel .modal-actions { margin-top: 8px; }
 .hidden { display: none; }
 
