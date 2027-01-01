@@ -304,12 +304,18 @@ export class Viewport {
     this.raycaster.params.Line = { threshold: this.worldTolerance(8) };
 
     if (this.selectionMode === "edge") {
+      const meshes: THREE.Object3D[] = [];
       const lines: THREE.Object3D[] = [];
       this.bodiesGroup.traverse((obj) => {
+        if ((obj as THREE.Mesh).isMesh) meshes.push(obj);
         if ((obj as THREE.LineSegments).isLineSegments) lines.push(obj);
       });
+      const faceHit = this.raycaster.intersectObjects(meshes, false)[0];
       const hits = this.raycaster.intersectObjects(lines, false);
-      const hit = hits[0];
+      const ranked = faceHit
+        ? [...hits].sort((a, b) => a.point.distanceTo(faceHit.point) - b.point.distanceTo(faceHit.point))
+        : hits;
+      const hit = ranked[0];
       if (!hit || hit.index === undefined) return null;
       const bodyId = hit.object.userData.bodyId as string;
       const body = this.bodies.find((item) => item.id === bodyId);

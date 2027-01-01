@@ -780,7 +780,12 @@ export class App {
       return;
     }
     this.solidCommand = command;
-    this.commandBodyId = this.bodies.length === 1 ? this.bodies[0].id : this.selectedBodyId();
+    this.commandBodyId =
+      command === "boolean"
+        ? null
+        : this.bodies.length === 1
+          ? this.bodies[0].id
+          : this.selectedBodyId();
     this.commandToolIds = [];
     this.commandEdges = [];
     this.commandFaces = [];
@@ -1168,7 +1173,9 @@ export class App {
       banner.textContent = "Shell: click faces to open, set thickness, then Apply";
     } else if (this.solidCommand === "boolean") {
       banner.classList.remove("hidden");
-      banner.textContent = "Combine: click the target body, then the tool bodies, then Apply";
+      banner.textContent = this.commandBodyId
+        ? "Combine: click tool bodies, choose join/cut/intersect, then Apply"
+        : "Combine: click the target body first, then the tool bodies";
     } else {
       banner.classList.add("hidden");
     }
@@ -1240,7 +1247,7 @@ export class App {
     }
     const rows = Object.entries(feature)
       .filter(([key]) => key !== "id")
-      .map(([key, value]) => `<div class="prop"><span>${key}</span><strong>${typeof value === "object" ? JSON.stringify(value) : String(value)}</strong></div>`)
+      .map(([key, value]) => `<div class="prop"><span>${key}</span><strong>${this.formatInspectorValue(key, value)}</strong></div>`)
       .join("");
     const editable =
       feature.type === "fillet" || feature.type === "chamfer" || feature.type === "shell"
@@ -1249,6 +1256,27 @@ export class App {
            <button class="btn" data-action="update-selected">Update</button>`
         : "";
     body.innerHTML = `${rows}${editable}<button class="btn danger" data-action="delete-selected">Delete feature</button>`;
+  }
+
+  private formatInspectorValue(key: string, value: unknown): string {
+    if (key === "edges") {
+      if (value === "all") return "All edges";
+      if (Array.isArray(value)) return `${value.length} edge${value.length === 1 ? "" : "s"}`;
+    }
+    if (key === "faces") {
+      if (value === "closed") return "Closed shell";
+      if (Array.isArray(value)) return `${value.length} face${value.length === 1 ? "" : "s"}`;
+    }
+    if (key === "toolBodyIds" && Array.isArray(value)) {
+      return value
+        .map((id) => this.bodies.find((body) => body.id === id)?.name ?? String(id))
+        .join(", ");
+    }
+    if (key === "targetBodyId" && typeof value === "string") {
+      return this.bodies.find((body) => body.id === value)?.name ?? value;
+    }
+    if (value && typeof value === "object") return JSON.stringify(value);
+    return String(value);
   }
 
   private commandInspectorHtml(): string {
