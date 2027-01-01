@@ -18,6 +18,7 @@ export const FEATURE_DEFINITIONS: Record<FeatureType, FeatureDefinition> = {
   box: { type: "box", label: "Box", createsSolid: true },
   cylinder: { type: "cylinder", label: "Cylinder", createsSolid: true },
   sphere: { type: "sphere", label: "Sphere", createsSolid: true },
+  mesh: { type: "mesh", label: "Mesh", createsSolid: false },
 };
 
 export function featureLabel(feature: Feature): string {

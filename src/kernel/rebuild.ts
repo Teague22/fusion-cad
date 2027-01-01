@@ -1,6 +1,7 @@
 import {
   draw,
   drawCircle,
+  exportSTEP,
   makeBox,
   makeCylinder,
   makeSphere,
@@ -12,9 +13,11 @@ import type {
   CadDocument,
   ExtrudeFeature,
   Feature,
+  MeshFeature,
   RevolveFeature,
   Sketch,
 } from "../document/types";
+import { meshEdges, meshNormals } from "../io/stl";
 import { extractProfiles, groupProfileRegions, type ProfileRegion } from "../sketch/profiles";
 import type { ClosedProfile } from "../sketch/geom";
 import type { BodyMesh } from "./protocol";
@@ -95,10 +98,29 @@ function meshBody(id: string, name: string, featureId: string, shape: Shape3D): 
     id,
     name,
     featureId,
+    kind: "solid",
     positions: Float32Array.from(faces.vertices),
     normals: Float32Array.from(faces.normals),
     indices: Uint32Array.from(faces.triangles),
     edges: Float32Array.from(edges.lines),
+  };
+}
+
+function meshFeatureBody(feature: MeshFeature): BodyMesh {
+  if (feature.positions.length < 9 || feature.indices.length < 3) {
+    throw new Error("Imported mesh has no triangles.");
+  }
+  const positions = Float32Array.from(feature.positions);
+  const indices = Uint32Array.from(feature.indices);
+  return {
+    id: feature.id,
+    name: feature.name,
+    featureId: feature.id,
+    kind: "mesh",
+    positions,
+    normals: meshNormals(positions, indices),
+    indices,
+    edges: meshEdges(indices, positions),
   };
 }
 
@@ -114,6 +136,10 @@ export function rebuildDocument(doc: CadDocument): { bodies: BodyMesh[]; warning
 
   for (const feature of doc.features) {
     try {
+      if (feature.type === "mesh") {
+        bodies.push(meshFeatureBody(feature));
+        continue;
+      }
       const shape = evaluateFeature(doc, feature);
       if (shape) {
         bodies.push(meshBody(feature.id, feature.name, feature.id, shape));
@@ -157,9 +183,51 @@ function evaluateFeature(doc: CadDocument, feature: Feature): Shape3D | null {
         feature.origin.y,
         feature.origin.z,
       ]);
+    case "mesh":
+      return null;
     default: {
       const unknown = feature as Feature;
       throw new Error(`Unsupported feature type: ${unknown.type}`);
     }
   }
+}
+
+export async function exportStepDocument(doc: CadDocument): Promise<{
+  bytes: ArrayBuffer;
+  skippedMeshes: string[];
+}> {
+  const shapes: { shape: Shape3D; name: string }[] = [];
+  const skippedMeshes: string[] = [];
+  const errors: string[] = [];
+
+  for (const feature of doc.features) {
+    if (feature.type === "mesh") {
+      skippedMeshes.push(feature.name);
+      continue;
+    }
+    try {
+      const shape = evaluateFeature(doc, feature);
+      if (shape) shapes.push({ shape, name: feature.name });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      errors.push(`${feature.name}: ${message}`);
+    }
+  }
+
+  if (shapes.length === 0) {
+    throw new Error(
+      skippedMeshes.length > 0
+        ? "STEP export needs a B-rep solid. Imported meshes are reference geometry only."
+        : "There are no solid bodies to export.",
+    );
+  }
+
+  const blob =
+    shapes.length === 1
+      ? shapes[0].shape.blobSTEP()
+      : exportSTEP(shapes, { unit: "mm", modelUnit: "mm" });
+  if (errors.length > 0) {
+    console.warn("STEP export skipped failed features:", errors);
+  }
+  return { bytes: await blob.arrayBuffer(), skippedMeshes };
 }

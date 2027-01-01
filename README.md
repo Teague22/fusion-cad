@@ -15,6 +15,9 @@ This repository currently contains the first usable foundation: a Fusion-like wo
 - Undo / redo
 - Save and open a local `.fusioncad.json` project file (download / upload)
 - Autosave of the current document in browser `localStorage`
+- STL export of the current solid bodies (binary by default, ASCII optional)
+- STEP export of B-rep solids through the OpenCASCADE WASM kernel
+- STL import as a mesh reference body, shown in the viewport and browser tree
 
 ## Geometry kernel
 
@@ -66,6 +69,17 @@ The site is then served at [https://teague22.github.io/fusion-cad/](https://teag
 5. **Finish Sketch** (or Enter).
 6. **Extrude** or **Revolve**. Select the sketch in the browser or timeline first if you have more than one.
 7. Orbit with left or right drag, pan with middle drag, zoom with the wheel.
+8. **Export STL** or **Export STEP** to download the current solids. **Import STL** adds a mesh reference body.
+
+## Import, export, and project files
+
+STL export writes the tessellated solid bodies currently in the document. Binary STL is the default; ASCII is available from the export dialog. Imported mesh bodies are reference geometry and are not included in STL or STEP export.
+
+STEP export is real OpenCASCADE output. The single-threaded `replicad-opencascadejs` WASM build includes `STEPControl_Writer` / `STEPCAFControl_Writer`, and replicad writes a Part 21 file (`ISO-10303-21`) in the browser worker. Mesh bodies cannot be converted back into B-rep solids here, so they are skipped.
+
+Imported STL files are parsed in the browser (binary or ASCII) and stored as `mesh` features. The project file **embeds** the triangle positions and indices. GitHub Pages has no server filesystem, and a path or filename reference would break as soon as the original STL is gone. Embedding keeps save, open, undo, and autosave self-contained. Large meshes make larger `.fusioncad.json` files; if `localStorage` quota is exceeded, autosave is skipped and download/upload remains the source of truth.
+
+Existing v1 `.fusioncad.json` files without mesh features still open.
 
 ## Architecture and extension points
 
@@ -76,7 +90,8 @@ Keep new work inside these modules so later Fusion-like features do not require 
 | `src/document/` | Parametric document, feature history, undo/redo, JSON save/open |
 | `src/sketch/` | Plane bases, snapping, closed-profile extraction |
 | `src/features/registry.ts` | Feature type catalogue. Add new types here first |
-| `src/kernel/` | OCCT/replicad rebuild. Runs in `worker.ts` |
+| `src/kernel/` | OCCT/replicad rebuild and STEP export. Runs in `worker.ts` |
+| `src/io/` | STL parse/write and file download helpers |
 | `src/viewport/` | Three.js scene, camera, sketch overlay |
 | `src/ui/` | Workspace chrome and modelling commands |
 
@@ -85,6 +100,7 @@ Document shape (`src/document/types.ts`):
 - `CadDocument.sketches` holds 2D geometry and dimensions
 - `CadDocument.features` is the timeline, in evaluation order
 - Solid features reference sketches by id and store their own parameters
+- Imported STL bodies are `mesh` features with embedded triangle data
 
 To add a feature such as fillet, chamfer, shell, boolean, or pattern:
 
@@ -93,7 +109,7 @@ To add a feature such as fillet, chamfer, shell, boolean, or pattern:
 3. Evaluate it in `src/kernel/rebuild.ts` (`evaluateFeature`)
 4. Add a toolbar command in `src/ui/App.ts`
 
-The kernel already has replicad/OCCT operations for fillet, chamfer, shell, fuse/cut, STEP, and STL. Those are the intended next modelling slices.
+The kernel already has replicad/OCCT operations for fillet, chamfer, shell, fuse/cut, and STEP import. Those are the intended next modelling slices.
 
 `src/sketch/planes.ts` matches replicad named planes, so sketch `(u, v)` coordinates stay consistent when more plane types (offset planes, face planes) are added.
 
@@ -102,7 +118,8 @@ The kernel already has replicad/OCCT operations for fillet, chamfer, shell, fuse
 - No constraint solver yet; dimensions rewrite the selected entity directly
 - Sketching is on the three origin planes, not on solid faces
 - Each solid feature currently creates its own body; join/cut/intersect booleans are not in the UI yet
-- No assemblies, drawings, or STEP/STL export UI yet (the kernel can already write those formats)
+- No assemblies, drawings, or STEP import yet
+- Imported STL bodies are display-only meshes, not editable parametric solids
 - Revolve uses a world axis (X/Y/Z), not a sketched construction line
 - Line profiles must form a closed chain of degree-2 vertices
 
@@ -113,5 +130,5 @@ The kernel already has replicad/OCCT operations for fillet, chamfer, shell, fuse
 - Fillet, chamfer, shell
 - Construction geometry and a real sketch constraint solver
 - Patterns, mirror, hole
-- STEP / STL import and export
+- STEP import
 - Assemblies and 2D drawings

@@ -94,9 +94,9 @@ export class Viewport {
       geometry.setAttribute("normal", new THREE.BufferAttribute(body.normals, 3));
       geometry.setIndex(new THREE.BufferAttribute(body.indices, 1));
       const material = new THREE.MeshStandardMaterial({
-        color: 0xc5ced6,
-        metalness: 0.18,
-        roughness: 0.42,
+        color: body.kind === "mesh" ? 0xd7b15a : 0xc5ced6,
+        metalness: body.kind === "mesh" ? 0.05 : 0.18,
+        roughness: body.kind === "mesh" ? 0.62 : 0.42,
         side: THREE.DoubleSide,
       });
       const mesh = new THREE.Mesh(geometry, material);
