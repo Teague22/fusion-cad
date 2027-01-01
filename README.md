@@ -2,7 +2,7 @@
 
 Browser-based parametric 3D modeller. The long-term aim is Fusion 360-style modelling in a static client-side app that can be hosted on GitHub Pages.
 
-This repository currently contains the first usable foundation: a Fusion-like workspace, sketching on origin planes, and real B-rep solids from extrude, revolve, and primitives.
+This repository currently contains a Fusion-like workspace, sketching on origin planes, B-rep solids, and modify/combine features.
 
 ## What works now
 
@@ -11,6 +11,8 @@ This repository currently contains the first usable foundation: a Fusion-like wo
 - Sketching on XY, XZ, or YZ: line, rectangle, circle, grid/point snap, basic driving dimensions
 - Solid features from closed sketch profiles: extrude (normal / reverse / symmetric) and revolve
 - Primitive solids: box, cylinder, sphere
+- Modify solids: fillet, chamfer, and shell, with edge/face picking
+- Combine bodies with join, cut, and intersect
 - Parametric document with feature history; changing a sketch or dimension rebuilds later solids
 - Undo / redo
 - Save and open a local `.fusioncad.json` project file (download / upload)
@@ -20,7 +22,7 @@ This repository currently contains the first usable foundation: a Fusion-like wo
 
 Solids are real OpenCASCADE B-rep models, compiled to WebAssembly through:
 
-- [`replicad`](https://replicad.xyz/) — modelling API (sketches, extrude, revolve, primitives, later fillet/boolean/export)
+- [`replicad`](https://replicad.xyz/) — modelling API (sketches, extrude, revolve, primitives, fillet, chamfer, shell, booleans)
 - [`replicad-opencascadejs`](https://www.npmjs.com/package/replicad-opencascadejs) — single-threaded OCCT WASM build
 
 The app loads **only the single-threaded kernel**. GitHub Pages cannot set COOP/COEP headers, so this project does not use `SharedArrayBuffer` or multithreaded WASM. The kernel runs in a Web Worker so the UI stays responsive while the ~22 MB WASM module loads and rebuilds.
@@ -35,6 +37,12 @@ npm run dev
 ```
 
 Open the URL Vite prints (usually `http://127.0.0.1:5173/`).
+
+Tests:
+
+```bash
+npm test
+```
 
 Production build:
 
@@ -65,7 +73,9 @@ The site is then served at [https://teague22.github.io/fusion-cad/](https://teag
 4. Optional: **Dimension** a line, rectangle, or circle and type a value.
 5. **Finish Sketch** (or Enter).
 6. **Extrude** or **Revolve**. Select the sketch in the browser or timeline first if you have more than one.
-7. Orbit with left or right drag, pan with middle drag, zoom with the wheel.
+7. Use **Fillet**, **Chamfer**, or **Shell**. Click edges or faces in the viewport, set the radius, distance, or thickness, then **Apply**.
+8. Use **Combine** to join, cut, or intersect bodies. Click the target body, then the tool bodies.
+9. Orbit with right drag, pan with middle drag, zoom with the wheel. During a modify command, left-click picks geometry.
 
 ## Architecture and extension points
 
@@ -76,7 +86,7 @@ Keep new work inside these modules so later Fusion-like features do not require 
 | `src/document/` | Parametric document, feature history, undo/redo, JSON save/open |
 | `src/sketch/` | Plane bases, snapping, closed-profile extraction |
 | `src/features/registry.ts` | Feature type catalogue. Add new types here first |
-| `src/kernel/` | OCCT/replicad rebuild. Runs in `worker.ts` |
+| `src/kernel/` | OCCT/replicad rebuild, topology matching, and failure messages. Runs in `worker.ts` |
 | `src/viewport/` | Three.js scene, camera, sketch overlay |
 | `src/ui/` | Workspace chrome and modelling commands |
 
@@ -90,10 +100,10 @@ To add a feature such as fillet, chamfer, shell, boolean, or pattern:
 
 1. Extend the `Feature` union in `src/document/types.ts`
 2. Register it in `src/features/registry.ts`
-3. Evaluate it in `src/kernel/rebuild.ts` (`evaluateFeature`)
+3. Evaluate it in `src/kernel/rebuild.ts`
 4. Add a toolbar command in `src/ui/App.ts`
 
-The kernel already has replicad/OCCT operations for fillet, chamfer, shell, fuse/cut, STEP, and STL. Those are the intended next modelling slices.
+Fillet, chamfer, shell, and boolean features store geometric edge/face fingerprints so they can rematch topology after an upstream rebuild. If OpenCASCADE rejects an operation, the previous body stays in the viewport and the timeline reports the error.
 
 `src/sketch/planes.ts` matches replicad named planes, so sketch `(u, v)` coordinates stay consistent when more plane types (offset planes, face planes) are added.
 
@@ -101,7 +111,6 @@ The kernel already has replicad/OCCT operations for fillet, chamfer, shell, fuse
 
 - No constraint solver yet; dimensions rewrite the selected entity directly
 - Sketching is on the three origin planes, not on solid faces
-- Each solid feature currently creates its own body; join/cut/intersect booleans are not in the UI yet
 - No assemblies, drawings, or STEP/STL export UI yet (the kernel can already write those formats)
 - Revolve uses a world axis (X/Y/Z), not a sketched construction line
 - Line profiles must form a closed chain of degree-2 vertices
@@ -109,8 +118,6 @@ The kernel already has replicad/OCCT operations for fillet, chamfer, shell, fuse
 ## Planned next
 
 - Face picking and sketch-on-face
-- Boolean join / cut / intersect
-- Fillet, chamfer, shell
 - Construction geometry and a real sketch constraint solver
 - Patterns, mirror, hole
 - STEP / STL import and export

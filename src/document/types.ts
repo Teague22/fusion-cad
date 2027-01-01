@@ -87,13 +87,75 @@ export interface SphereFeature {
   origin: Vec3;
 }
 
+/** Geometric fingerprint used to rematch an edge after a parametric rebuild. */
+export interface EdgeRef {
+  midpoint: Vec3;
+  direction: Vec3;
+  length: number;
+  normalizedMidpoint: Vec3;
+}
+
+/** Geometric fingerprint used to rematch a face after a parametric rebuild. */
+export interface FaceRef {
+  center: Vec3;
+  normal: Vec3;
+  area: number;
+  normalizedCenter: Vec3;
+}
+
+export type EdgeSelection = "all" | EdgeRef[];
+export type FaceSelection = "closed" | FaceRef[];
+
+export interface FilletFeature {
+  id: string;
+  type: "fillet";
+  name: string;
+  targetBodyId: string;
+  radius: number;
+  edges: EdgeSelection;
+}
+
+export interface ChamferFeature {
+  id: string;
+  type: "chamfer";
+  name: string;
+  targetBodyId: string;
+  distance: number;
+  edges: EdgeSelection;
+}
+
+export interface ShellFeature {
+  id: string;
+  type: "shell";
+  name: string;
+  targetBodyId: string;
+  thickness: number;
+  faces: FaceSelection;
+}
+
+export type BooleanOperation = "join" | "cut" | "intersect";
+
+export interface BooleanFeature {
+  id: string;
+  type: "boolean";
+  name: string;
+  operation: BooleanOperation;
+  targetBodyId: string;
+  toolBodyIds: string[];
+  keepTools: boolean;
+}
+
 export type Feature =
   | SketchFeature
   | ExtrudeFeature
   | RevolveFeature
   | BoxFeature
   | CylinderFeature
-  | SphereFeature;
+  | SphereFeature
+  | FilletFeature
+  | ChamferFeature
+  | ShellFeature
+  | BooleanFeature;
 
 export type FeatureType = Feature["type"];
 
@@ -117,3 +179,5 @@ export type WorkspaceMode = "model" | "sketch";
 export type SketchTool = "select" | "line" | "rectangle" | "circle" | "dimension";
 
 export type ModelTool = "select" | "extrude" | "revolve" | "box" | "cylinder" | "sphere";
+
+export type SolidCommand = "fillet" | "chamfer" | "shell" | "boolean";

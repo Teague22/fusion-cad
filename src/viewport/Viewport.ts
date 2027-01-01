@@ -1,7 +1,8 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
-import type { CadDocument, PlaneId, Sketch, Vec2, Vec3 } from "../document/types";
+import type { CadDocument, EdgeRef, FaceRef, PlaneId, Sketch, Vec2, Vec3 } from "../document/types";
 import type { BodyMesh } from "../kernel/protocol";
+import { edgeRefFromTopology, faceRefFromTopology, sameEdgeRef, sameFaceRef } from "../kernel/topology";
 import { rectangleCorners } from "../sketch/geom";
 import { PLANES, planeToWorld } from "../sketch/planes";
 
@@ -15,6 +16,19 @@ export interface ViewportPointer {
   buttons: number;
   shift: boolean;
   alt: boolean;
+  clientX: number;
+  clientY: number;
+}
+
+export type SelectionMode = "none" | "edge" | "face" | "body";
+
+export interface ViewportPick {
+  bodyId: string;
+  kind: "edge" | "face" | "body";
+  edge?: EdgeRef;
+  face?: FaceRef;
+  edgeIndex?: number;
+  faceIndex?: number;
 }
 
 export class Viewport {
@@ -27,15 +41,23 @@ export class Viewport {
   private readonly bodiesGroup = new THREE.Group();
   private readonly sketchGroup = new THREE.Group();
   private readonly previewGroup = new THREE.Group();
+  private readonly highlightGroup = new THREE.Group();
   private readonly helperGroup = new THREE.Group();
   private readonly raycaster = new THREE.Raycaster();
   private sketchPlane: THREE.Plane | null = null;
   private animation = 0;
   private resizeObserver: ResizeObserver;
+  private bodies: BodyMesh[] = [];
+  private selectionMode: SelectionMode = "none";
+  private selectedEdges: { bodyId: string; edge: EdgeRef }[] = [];
+  private selectedFaces: { bodyId: string; face: FaceRef }[] = [];
+  private selectedBodies: string[] = [];
+  private pointerDown: { x: number; y: number } | null = null;
 
   onPointerDown?: (event: ViewportPointer) => void;
   onPointerMove?: (event: ViewportPointer) => void;
   onPointerUp?: (event: ViewportPointer) => void;
+  onPick?: (pick: ViewportPick) => void;
 
   private readonly container: HTMLElement;
 
@@ -67,7 +89,16 @@ export class Viewport {
     key.position.set(80, -60, 140);
     const fill = new THREE.DirectionalLight(0x9ec4ff, 0.35);
     fill.position.set(-90, 70, 40);
-    this.scene.add(hemi, key, fill, this.helperGroup, this.bodiesGroup, this.sketchGroup, this.previewGroup);
+    this.scene.add(
+      hemi,
+      key,
+      fill,
+      this.helperGroup,
+      this.bodiesGroup,
+      this.sketchGroup,
+      this.previewGroup,
+      this.highlightGroup,
+    );
 
     this.buildHelpers();
     this.bindEvents();
@@ -86,21 +117,47 @@ export class Viewport {
     this.controls.enableRotate = true;
   }
 
+  setSelectionMode(mode: SelectionMode): void {
+    this.selectionMode = mode;
+    if (mode === "none") {
+      this.controls.mouseButtons.LEFT = THREE.MOUSE.ROTATE;
+      this.controls.enableRotate = true;
+    } else {
+      this.controls.mouseButtons.LEFT = THREE.MOUSE.PAN;
+      this.controls.enableRotate = true;
+    }
+  }
+
+  setSelectionHighlights(options: {
+    edges?: { bodyId: string; edge: EdgeRef }[];
+    faces?: { bodyId: string; face: FaceRef }[];
+    bodies?: string[];
+  }): void {
+    this.selectedEdges = options.edges ?? [];
+    this.selectedFaces = options.faces ?? [];
+    this.selectedBodies = options.bodies ?? [];
+    this.rebuildHighlights();
+  }
+
   setBodies(bodies: BodyMesh[]): void {
+    this.bodies = bodies;
     this.clearGroup(this.bodiesGroup);
     for (const body of bodies) {
       const geometry = new THREE.BufferGeometry();
       geometry.setAttribute("position", new THREE.BufferAttribute(body.positions, 3));
       geometry.setAttribute("normal", new THREE.BufferAttribute(body.normals, 3));
       geometry.setIndex(new THREE.BufferAttribute(body.indices, 1));
+      const selected = this.selectedBodies.includes(body.id);
       const material = new THREE.MeshStandardMaterial({
-        color: 0xc5ced6,
+        color: selected ? 0x8fd4f5 : 0xc5ced6,
         metalness: 0.18,
         roughness: 0.42,
         side: THREE.DoubleSide,
       });
       const mesh = new THREE.Mesh(geometry, material);
       mesh.name = body.id;
+      mesh.userData.bodyId = body.id;
+      mesh.userData.faceGroups = body.faceGroups;
 
       const edgeGeom = new THREE.BufferGeometry();
       edgeGeom.setAttribute("position", new THREE.BufferAttribute(body.edges, 3));
@@ -108,10 +165,13 @@ export class Viewport {
         edgeGeom,
         new THREE.LineBasicMaterial({ color: 0x1a1f24 }),
       );
+      edges.userData.bodyId = body.id;
+      edges.userData.edgeGroups = body.edgeGroups;
       const group = new THREE.Group();
       group.add(mesh, edges);
       this.bodiesGroup.add(group);
     }
+    this.rebuildHighlights();
   }
 
   setDocumentSketches(doc: CadDocument, activeSketchId: string | null): void {
@@ -234,6 +294,66 @@ export class Viewport {
       buttons: event.buttons,
       shift: event.shiftKey,
       alt: event.altKey,
+      clientX: event.clientX,
+      clientY: event.clientY,
+    };
+  }
+
+  pickTopology(event: ViewportPointer): ViewportPick | null {
+    this.raycaster.setFromCamera(event.ndc, this.camera);
+    this.raycaster.params.Line = { threshold: this.worldTolerance(8) };
+
+    if (this.selectionMode === "edge") {
+      const lines: THREE.Object3D[] = [];
+      this.bodiesGroup.traverse((obj) => {
+        if ((obj as THREE.LineSegments).isLineSegments) lines.push(obj);
+      });
+      const hits = this.raycaster.intersectObjects(lines, false);
+      const hit = hits[0];
+      if (!hit || hit.index === undefined) return null;
+      const bodyId = hit.object.userData.bodyId as string;
+      const body = this.bodies.find((item) => item.id === bodyId);
+      if (!body) return null;
+      const pointIndex = hit.index;
+      const group = body.edgeGroups.find(
+        (item) => pointIndex >= item.start && pointIndex < item.start + item.count,
+      );
+      if (!group || group.edgeIndex < 0) return null;
+      const edge = body.topology.edges[group.edgeIndex];
+      if (!edge) return null;
+      return {
+        bodyId,
+        kind: "edge",
+        edgeIndex: group.edgeIndex,
+        edge: edgeRefFromTopology(edge),
+      };
+    }
+
+    const meshes: THREE.Object3D[] = [];
+    this.bodiesGroup.traverse((obj) => {
+      if ((obj as THREE.Mesh).isMesh) meshes.push(obj);
+    });
+    const hits = this.raycaster.intersectObjects(meshes, false);
+    const hit = hits[0];
+    if (!hit || hit.faceIndex === undefined || hit.faceIndex === null) return null;
+    const bodyId = hit.object.userData.bodyId as string;
+    const body = this.bodies.find((item) => item.id === bodyId);
+    if (!body) return null;
+    if (this.selectionMode === "body" || this.selectionMode === "none") {
+      return { bodyId, kind: "body" };
+    }
+    const offset = hit.faceIndex * 3;
+    const group = body.faceGroups.find(
+      (item) => offset >= item.start && offset < item.start + item.count,
+    );
+    if (!group || group.faceIndex < 0) return { bodyId, kind: "body" };
+    const face = body.topology.faces[group.faceIndex];
+    if (!face) return { bodyId, kind: "body" };
+    return {
+      bodyId,
+      kind: "face",
+      faceIndex: group.faceIndex,
+      face: faceRefFromTopology(face),
     };
   }
 
@@ -359,15 +479,82 @@ export class Viewport {
     return sprite;
   }
 
+  private rebuildHighlights(): void {
+    this.clearGroup(this.highlightGroup);
+    for (const body of this.bodies) {
+      const selectedEdges = this.selectedEdges.filter((item) => item.bodyId === body.id);
+      if (selectedEdges.length) {
+        const positions: number[] = [];
+        for (const selected of selectedEdges) {
+          const topo = body.topology.edges.find((edge) => sameEdgeRef(edge, selected.edge));
+          if (!topo) continue;
+          const group = body.edgeGroups.find((item) => item.edgeIndex === topo.index);
+          if (!group) continue;
+          for (let i = 0; i < group.count; i += 1) {
+            const offset = (group.start + i) * 3;
+            positions.push(body.edges[offset], body.edges[offset + 1], body.edges[offset + 2]);
+          }
+        }
+        if (positions.length >= 6) {
+          const geometry = new THREE.BufferGeometry();
+          geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+          this.highlightGroup.add(
+            new THREE.LineSegments(geometry, new THREE.LineBasicMaterial({ color: 0x4cc3ff, linewidth: 2 })),
+          );
+        }
+      }
+
+      const selectedFaces = this.selectedFaces.filter((item) => item.bodyId === body.id);
+      if (selectedFaces.length) {
+        const indices: number[] = [];
+        for (const selected of selectedFaces) {
+          const topo = body.topology.faces.find((face) => sameFaceRef(face, selected.face));
+          if (!topo) continue;
+          const group = body.faceGroups.find((item) => item.faceIndex === topo.index);
+          if (!group) continue;
+          for (let i = 0; i < group.count; i += 1) {
+            indices.push(body.indices[group.start + i]);
+          }
+        }
+        if (indices.length) {
+          const geometry = new THREE.BufferGeometry();
+          geometry.setAttribute("position", new THREE.BufferAttribute(body.positions, 3));
+          geometry.setIndex(indices);
+          this.highlightGroup.add(
+            new THREE.Mesh(
+              geometry,
+              new THREE.MeshBasicMaterial({
+                color: 0xf0c14a,
+                transparent: true,
+                opacity: 0.45,
+                side: THREE.DoubleSide,
+                depthTest: true,
+              }),
+            ),
+          );
+        }
+      }
+    }
+  }
+
   private bindEvents(): void {
     this.canvas.addEventListener("pointerdown", (event) => {
+      this.pointerDown = { x: event.clientX, y: event.clientY };
       this.onPointerDown?.(this.pick(event));
     });
     this.canvas.addEventListener("pointermove", (event) => {
       this.onPointerMove?.(this.pick(event));
     });
     this.canvas.addEventListener("pointerup", (event) => {
-      this.onPointerUp?.(this.pick(event));
+      const pointer = this.pick(event);
+      this.onPointerUp?.(pointer);
+      const start = this.pointerDown;
+      this.pointerDown = null;
+      if (!start || this.selectionMode === "none" || event.button !== 0) return;
+      const moved = Math.hypot(event.clientX - start.x, event.clientY - start.y);
+      if (moved > 4) return;
+      const hit = this.pickTopology(pointer);
+      if (hit) this.onPick?.(hit);
     });
     this.canvas.addEventListener("contextmenu", (event) => event.preventDefault());
   }

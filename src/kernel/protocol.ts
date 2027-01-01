@@ -1,4 +1,18 @@
 import type { CadDocument } from "../document/types";
+import type { BodyTopology } from "./topology";
+
+export interface MeshGroup {
+  start: number;
+  count: number;
+}
+
+export interface FaceMeshGroup extends MeshGroup {
+  faceIndex: number;
+}
+
+export interface EdgeMeshGroup extends MeshGroup {
+  edgeIndex: number;
+}
 
 export interface BodyMesh {
   id: string;
@@ -8,6 +22,9 @@ export interface BodyMesh {
   normals: Float32Array;
   indices: Uint32Array;
   edges: Float32Array;
+  faceGroups: FaceMeshGroup[];
+  edgeGroups: EdgeMeshGroup[];
+  topology: BodyTopology;
 }
 
 export interface RebuildSuccess {
