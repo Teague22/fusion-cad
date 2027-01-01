@@ -1,0 +1,24 @@
+{
+  "name": "fusion-cad",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Browser-based parametric 3D modeller",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "preview:pages": "vite preview --base /fusion-cad/",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "replicad": "^1.2.2",
+    "replicad-opencascadejs": "^1.2.1",
+    "three": "^0.188.0"
+  },
+  "devDependencies": {
+    "@types/three": "^0.188.0",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6"
+  }
+}

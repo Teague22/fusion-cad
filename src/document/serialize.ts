@@ -1,0 +1,58 @@
+import type { CadDocument } from "./types";
+
+export function serializeDocument(doc: CadDocument): string {
+  return JSON.stringify(doc, null, 2);
+}
+
+export function parseDocument(text: string): CadDocument {
+  const data = JSON.parse(text) as Partial<CadDocument>;
+  if (data.format !== "fusion-cad" || data.version !== 1) {
+    throw new Error("This file is not a Fusion CAD v1 project.");
+  }
+  if (!Array.isArray(data.sketches) || !Array.isArray(data.features)) {
+    throw new Error("Project file is missing sketches or features.");
+  }
+  return {
+    format: "fusion-cad",
+    version: 1,
+    name: data.name || "Untitled",
+    units: "mm",
+    sketches: data.sketches,
+    features: data.features,
+  };
+}
+
+export function downloadDocument(doc: CadDocument): void {
+  const blob = new Blob([serializeDocument(doc)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const anchor = window.document.createElement("a");
+  const safe = doc.name.replace(/[^\w.-]+/g, "_") || "untitled";
+  anchor.href = url;
+  anchor.download = `${safe}.fusioncad.json`;
+  anchor.click();
+  URL.revokeObjectURL(url);
+}
+
+export async function readDocumentFile(file: File): Promise<CadDocument> {
+  const text = await file.text();
+  return parseDocument(text);
+}
+
+const STORAGE_KEY = "fusion-cad:autosave";
+
+export function autosaveDocument(doc: CadDocument): void {
+  try {
+    localStorage.setItem(STORAGE_KEY, serializeDocument(doc));
+  } catch {
+    // Ignore quota errors; download/upload remains the source of truth.
+  }
+}
+
+export function loadAutosave(): CadDocument | null {
+  try {
+    const text = localStorage.getItem(STORAGE_KEY);
+    return text ? parseDocument(text) : null;
+  } catch {
+    return null;
+  }
+}
