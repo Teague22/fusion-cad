@@ -8,8 +8,8 @@ This repository currently contains the first usable foundation: a Fusion-like wo
 
 - Desktop-style workspace: top toolbar, left browser, central 3D viewport, right properties panel, bottom feature timeline
 - Viewport navigation: orbit, pan, zoom, named views, fit, XY grid, origin axes
-- Sketching on XY, XZ, or YZ: line, rectangle, circle, grid/point snap, basic driving dimensions
-- Solid features from closed sketch profiles: extrude (normal / reverse / symmetric) and revolve
+- Sketching on XY, XZ, or YZ: start from a plane in the 3D viewer or browser, then draw lines, rectangles (drag or click-click), and circles with grid/point snap and basic driving dimensions
+- Solid features from closed sketch profiles: extrude by selecting a profile face and dragging the distance, with a right-side options panel (normal / reverse / symmetric), and revolve
 - Primitive solids: box, cylinder, sphere
 - Parametric document with feature history; changing a sketch or dimension rebuilds later solids
 - Undo / redo
@@ -63,11 +63,11 @@ The site is then served at [https://teague22.github.io/fusion-cad/](https://teag
 ## How to model
 
 1. Wait for the status bar to report that the kernel is ready.
-2. **Create Sketch**, choose XY / XZ / YZ.
-3. Draw a closed profile with Rectangle, Circle, or a closed Line chain. Snap is 5 mm, and existing points snap too.
+2. Start a sketch by clicking an origin plane in the 3D viewer, clicking XY / XZ / YZ in the browser, or using **Create Sketch**.
+3. Draw a closed profile with Rectangle, Circle, or a closed Line chain. Rectangle supports press-drag-release, and click-click still works. Snap is 5 mm, and existing points snap too.
 4. Optional: **Dimension** a line, rectangle, or circle and type a value.
 5. **Finish Sketch** (or Enter).
-6. **Extrude** or **Revolve**. Select the sketch in the browser or timeline first if you have more than one.
+6. **Extrude**: select the sketch profile face, drag it up or down to set the distance, and confirm in the Extrude panel on the right. Typed distance and direction stay in sync with the drag. **Revolve** still uses its dialog. Select the sketch in the browser or timeline first if you have more than one.
 7. Orbit with left or right drag, pan with middle drag, zoom with the wheel.
 8. **Export STL** or **Export STEP** to download the current solids. **Import STL** adds a mesh reference body.
 
@@ -116,7 +116,7 @@ The kernel already has replicad/OCCT operations for fillet, chamfer, shell, fuse
 ## Current limits
 
 - No constraint solver yet; dimensions rewrite the selected entity directly
-- Sketching is on the three origin planes, not on solid faces
+- Sketching is on the three origin planes, not on solid faces. Hovering XY / XZ / YZ in the browser highlights that plane in green in the viewport
 - Each solid feature currently creates its own body; join/cut/intersect booleans are not in the UI yet
 - No assemblies, drawings, or STEP import yet
 - Imported STL bodies are display-only meshes, not editable parametric solids

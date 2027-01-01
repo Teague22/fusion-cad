@@ -42,8 +42,13 @@ function regionToDrawing(region: ProfileRegion): Drawing {
   return drawing;
 }
 
-function sketchToDrawings(sketch: Sketch): Drawing[] {
-  const regions = groupProfileRegions(extractProfiles(sketch));
+function sketchToDrawings(sketch: Sketch, profileIds?: string[]): Drawing[] {
+  let profiles = extractProfiles(sketch);
+  if (profileIds && profileIds.length > 0) {
+    const wanted = new Set(profileIds);
+    profiles = profiles.filter((profile) => profile.sourceIds.some((id) => wanted.has(id)));
+  }
+  const regions = groupProfileRegions(profiles);
   if (regions.length === 0) {
     throw new Error(`${sketch.name} has no closed profile to build from.`);
   }
@@ -66,7 +71,7 @@ function fuseAll(shapes: Shape3D[]): Shape3D {
 }
 
 function extrudeSketch(sketch: Sketch, feature: ExtrudeFeature): Shape3D {
-  const drawings = sketchToDrawings(sketch);
+  const drawings = sketchToDrawings(sketch, feature.profileIds);
   const solids = drawings.map((drawing) => {
     const profile = asSketch(drawing, sketch.plane);
     if (feature.direction === "symmetric") {

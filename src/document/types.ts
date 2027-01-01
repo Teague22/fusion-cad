@@ -49,6 +49,8 @@ export interface ExtrudeFeature {
   sketchId: string;
   distance: number;
   direction: ExtrudeDirection;
+  /** When set, only these sketch profile source ids are extruded. */
+  profileIds?: string[];
 }
 
 export interface RevolveFeature {
@@ -126,7 +128,7 @@ export interface BodyRecord {
   featureId: string;
 }
 
-export type WorkspaceMode = "model" | "sketch";
+export type WorkspaceMode = "model" | "sketch" | "extrude";
 
 export type SketchTool = "select" | "line" | "rectangle" | "circle" | "dimension";
 
