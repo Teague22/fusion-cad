@@ -29,6 +29,7 @@ import { Viewport, type ViewportPointer } from "../viewport/Viewport";
 import { openFormDialog, toast } from "./dialogs";
 
 const GRID = 5;
+const DRAG_THRESHOLD_PX = 4;
 
 export class App {
   private readonly store = new DocumentStore();
@@ -45,6 +46,18 @@ export class App {
   private lineChainStart: Vec2 | null = null;
   private hover: Vec2 | null = null;
   private rebuildToken = 0;
+  private selectedPlane: PlaneId | null = null;
+  private browserHoveredPlane: PlaneId | null = null;
+  private rectangleGesture: {
+    startClientX: number;
+    startClientY: number;
+    fromExistingDraft: boolean;
+  } | null = null;
+  private modelClick: {
+    startClientX: number;
+    startClientY: number;
+    plane: PlaneId | null;
+  } | null = null;
 
   private readonly root: HTMLElement;
 
@@ -80,10 +93,18 @@ export class App {
       bodies: () => this.bodies.length,
       bodyNames: () => this.bodies.map((body) => body.name),
       bodyKinds: () => this.bodies.map((body) => body.kind),
-      planePointToClient: (u: number, v: number) => {
+      mode: () => this.mode,
+      sketchTool: () => this.sketchTool,
+      selectedPlane: () => this.selectedPlane,
+      highlightedPlane: () => this.viewport.highlightedPlane(),
+      planeHighlightColor: (plane: PlaneId) => this.viewport.planeHighlightColor(plane),
+      activeSketch: () => this.activeSketch(),
+      sketches: () => this.store.doc.sketches,
+      planePointToClient: (u: number, v: number, plane?: PlaneId) => {
         const sketch = this.activeSketch();
-        if (!sketch) return null;
-        return this.viewport.worldToClient(planeToWorld(sketch.plane, { x: u, y: v }));
+        const planeId = plane ?? sketch?.plane;
+        if (!planeId) return null;
+        return this.viewport.worldToClient(planeToWorld(planeId, { x: u, y: v }));
       },
     };
   }
@@ -144,12 +165,28 @@ export class App {
 
   private bindChrome(): void {
     this.root.addEventListener("click", (event) => {
-      const target = (event.target as HTMLElement).closest("[data-action], [data-view], [data-tool], [data-select]") as HTMLElement | null;
+      const target = (event.target as HTMLElement).closest("[data-action], [data-view], [data-tool], [data-select], [data-plane]") as HTMLElement | null;
       if (!target) return;
       if (target.dataset.action) void this.handleAction(target.dataset.action);
       if (target.dataset.view) this.viewport.setView(target.dataset.view as never);
       if (target.dataset.tool) this.setSketchTool(target.dataset.tool as SketchTool);
       if (target.dataset.select) this.selectFeature(target.dataset.select);
+      if (target.dataset.plane) this.startSketchOnPlane(target.dataset.plane as PlaneId);
+    });
+
+    const browser = this.root.querySelector(".browser")!;
+    browser.addEventListener("pointerover", (event) => {
+      const item = (event.target as HTMLElement).closest("[data-plane]") as HTMLElement | null;
+      if (!item?.dataset.plane) return;
+      this.setBrowserHoveredPlane(item.dataset.plane as PlaneId);
+    });
+    browser.addEventListener("pointerout", (event) => {
+      const pointer = event as PointerEvent;
+      const item = (pointer.target as HTMLElement).closest("[data-plane]") as HTMLElement | null;
+      if (!item) return;
+      const next = pointer.relatedTarget as Node | null;
+      if (next && item.contains(next)) return;
+      this.setBrowserHoveredPlane(null);
     });
 
     window.addEventListener("keydown", (event) => {
@@ -197,7 +234,7 @@ export class App {
   private bindViewport(): void {
     this.viewport.onPointerDown = (pointer) => this.onPointerDown(pointer);
     this.viewport.onPointerMove = (pointer) => this.onPointerMove(pointer);
-    this.viewport.onPointerUp = () => undefined;
+    this.viewport.onPointerUp = (pointer) => this.onPointerUp(pointer);
   }
 
   private async handleAction(action: string): Promise<void> {
@@ -367,6 +404,10 @@ export class App {
   }
 
   private async createSketch(): Promise<void> {
+    if (this.selectedPlane) {
+      this.startSketchOnPlane(this.selectedPlane);
+      return;
+    }
     const result = await openFormDialog("Create Sketch", [
       {
         name: "plane",
@@ -381,7 +422,12 @@ export class App {
       },
     ], "Create");
     if (!result) return;
-    const plane = result.plane as PlaneId;
+    this.startSketchOnPlane(result.plane as PlaneId);
+  }
+
+  private startSketchOnPlane(plane: PlaneId): void {
+    if (this.mode === "sketch") this.finishSketch();
+    this.selectedPlane = plane;
     const sketchId = createId("sk");
     this.store.commit((doc) => {
       const name = nextName(doc.sketches.map((s) => s.name), "Sketch");
@@ -412,6 +458,8 @@ export class App {
     this.selectedFeatureId = this.store.doc.features.find((f) => f.type === "sketch" && f.sketchId === sketchId)?.id ?? null;
     this.draftPoints = [];
     this.lineChainStart = null;
+    this.selectedPlane = sketch.plane;
+    this.viewport.setSelectedPlane(sketch.plane);
     this.viewport.enterSketch(sketch.plane);
     this.viewport.setLeftButtonOrbit(false);
     this.refreshChrome();
@@ -435,8 +483,11 @@ export class App {
     this.activeSketchId = null;
     this.draftPoints = [];
     this.lineChainStart = null;
+    this.rectangleGesture = null;
     this.viewport.exitSketch();
     this.viewport.setLeftButtonOrbit(true);
+    this.selectedPlane = null;
+    this.viewport.setSelectedPlane(null);
     this.viewport.camera.up.set(0, 0, 1);
     const coord = this.root.querySelector("#coord-text");
     if (coord) coord.textContent = "X 0.00  Y 0.00  Z 0.00";
@@ -448,6 +499,7 @@ export class App {
     this.sketchTool = tool;
     this.draftPoints = [];
     this.lineChainStart = null;
+    this.rectangleGesture = null;
     this.viewport.clearPreview();
     this.refreshChrome();
   }
@@ -455,10 +507,22 @@ export class App {
   private cancelDraft(): void {
     this.draftPoints = [];
     this.lineChainStart = null;
+    this.rectangleGesture = null;
     this.viewport.clearPreview();
   }
 
+  private setBrowserHoveredPlane(plane: PlaneId | null): void {
+    this.browserHoveredPlane = plane;
+    this.viewport.setBrowserHoveredPlane(plane);
+    for (const item of this.root.querySelectorAll<HTMLElement>("[data-plane]")) {
+      item.classList.toggle("hovered", item.dataset.plane === plane);
+    }
+  }
+
   private onPointerMove(pointer: ViewportPointer): void {
+    if (this.mode === "model") {
+      this.viewport.setViewportHoveredPlane(pointer.originPlane);
+    }
     const sketchPoint = this.sketchPointFromPointer(pointer);
     this.hover = sketchPoint;
     const coord = this.root.querySelector("#coord-text");
@@ -470,7 +534,16 @@ export class App {
   }
 
   private onPointerDown(pointer: ViewportPointer): void {
-    if (this.mode !== "sketch" || pointer.button !== 0) return;
+    if (pointer.button !== 0) return;
+    if (this.mode === "model") {
+      this.modelClick = {
+        startClientX: pointer.clientX,
+        startClientY: pointer.clientY,
+        plane: pointer.originPlane,
+      };
+      return;
+    }
+    if (this.mode !== "sketch") return;
     const sketch = this.activeSketch();
     const point = this.sketchPointFromPointer(pointer);
     if (!sketch || !point) return;
@@ -507,17 +580,12 @@ export class App {
     }
 
     if (this.sketchTool === "rectangle") {
+      this.rectangleGesture = {
+        startClientX: pointer.clientX,
+        startClientY: pointer.clientY,
+        fromExistingDraft: this.draftPoints.length > 0,
+      };
       if (this.draftPoints.length === 0) this.draftPoints = [point];
-      else {
-        const a = this.draftPoints[0];
-        const origin = { x: Math.min(a.x, point.x), y: Math.min(a.y, point.y) };
-        const width = Math.abs(point.x - a.x);
-        const height = Math.abs(point.y - a.y);
-        if (width > 1e-6 && height > 1e-6) {
-          this.addEntity({ id: createId("rc"), type: "rectangle", origin, width, height });
-        }
-        this.draftPoints = [];
-      }
       this.updatePreview();
       return;
     }
@@ -538,6 +606,46 @@ export class App {
       }
       this.updatePreview();
     }
+  }
+
+  private onPointerUp(pointer: ViewportPointer): void {
+    if (pointer.button !== 0) return;
+    if (this.mode === "model") {
+      const click = this.modelClick;
+      this.modelClick = null;
+      if (!click?.plane) return;
+      const moved = Math.hypot(pointer.clientX - click.startClientX, pointer.clientY - click.startClientY);
+      if (moved > DRAG_THRESHOLD_PX) return;
+      this.startSketchOnPlane(click.plane);
+      return;
+    }
+    if (this.mode !== "sketch" || this.sketchTool !== "rectangle" || !this.rectangleGesture) return;
+    const gesture = this.rectangleGesture;
+    this.rectangleGesture = null;
+    const point = this.sketchPointFromPointer(pointer);
+    const start = this.draftPoints[0];
+    if (!point || !start) {
+      this.draftPoints = [];
+      this.updatePreview();
+      return;
+    }
+    const moved = Math.hypot(pointer.clientX - gesture.startClientX, pointer.clientY - gesture.startClientY);
+    if (!gesture.fromExistingDraft && moved <= DRAG_THRESHOLD_PX) {
+      this.updatePreview();
+      return;
+    }
+    this.commitRectangle(start, point);
+  }
+
+  private commitRectangle(a: Vec2, b: Vec2): void {
+    const origin = { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y) };
+    const width = Math.abs(b.x - a.x);
+    const height = Math.abs(b.y - a.y);
+    if (width > 1e-6 && height > 1e-6) {
+      this.addEntity({ id: createId("rc"), type: "rectangle", origin, width, height });
+    }
+    this.draftPoints = [];
+    this.updatePreview();
   }
 
   private async applyDimension(sketch: Sketch, point: Vec2): Promise<void> {
@@ -828,6 +936,9 @@ export class App {
 
   private onDocumentChanged(): void {
     autosaveDocument(this.store.doc);
+    if (this.mode === "sketch" && this.activeSketchId && !this.activeSketch()) {
+      this.exitSketch(false);
+    }
     this.refreshChrome();
     this.syncViewport();
     void this.rebuild();
@@ -917,7 +1028,10 @@ export class App {
     if (this.mode === "sketch") {
       const sketch = this.activeSketch();
       banner.classList.remove("hidden");
-      banner.textContent = `${sketch?.name ?? "Sketch"} on ${sketch?.plane ?? ""} · grid ${GRID} mm · Enter to finish`;
+      banner.textContent = `${sketch?.name ?? "Sketch"} on ${sketch?.plane ?? ""} · grid ${GRID} mm · drag or click two corners · Enter to finish`;
+    } else if (this.selectedPlane) {
+      banner.classList.remove("hidden");
+      banner.textContent = `${this.selectedPlane} plane selected · click a plane to start sketching`;
     } else {
       banner.classList.add("hidden");
     }
@@ -947,9 +1061,9 @@ export class App {
     tree.innerHTML = `
       <div class="tree-section">
         <h3>Origin</h3>
-        <div class="tree-item static">XY Plane</div>
-        <div class="tree-item static">XZ Plane</div>
-        <div class="tree-item static">YZ Plane</div>
+        <button class="tree-item plane-item ${this.browserHoveredPlane === "XY" ? "hovered" : ""} ${this.selectedPlane === "XY" ? "selected" : ""}" data-plane="XY">XY Plane</button>
+        <button class="tree-item plane-item ${this.browserHoveredPlane === "XZ" ? "hovered" : ""} ${this.selectedPlane === "XZ" ? "selected" : ""}" data-plane="XZ">XZ Plane</button>
+        <button class="tree-item plane-item ${this.browserHoveredPlane === "YZ" ? "hovered" : ""} ${this.selectedPlane === "YZ" ? "selected" : ""}" data-plane="YZ">YZ Plane</button>
       </div>
       <div class="tree-section">
         <h3>Sketches</h3>
@@ -981,7 +1095,7 @@ export class App {
     const feature = this.store.doc.features.find((item) => item.id === this.selectedFeatureId);
     if (!feature) {
       body.innerHTML = `<p class="muted">Select a timeline feature to inspect it. Click a sketch in the browser to edit it.</p>
-        <p class="muted">Orbit: left or right drag. Pan: middle drag. Zoom: wheel.</p>`;
+        <p class="muted">Click an origin plane in the viewport to start a sketch. Orbit: left or right drag. Pan: middle drag. Zoom: wheel.</p>`;
       return;
     }
     const rows =

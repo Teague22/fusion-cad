@@ -92,6 +92,8 @@ button, input, select { font: inherit; }
   padding: 6px 8px; border-radius: 6px; text-align: left; cursor: pointer;
 }
 .tree-item.static { cursor: default; color: #c9d4dc; }
+.tree-item.plane-item { cursor: pointer; color: #c9d4dc; }
+.tree-item.plane-item:hover, .tree-item.plane-item.hovered { background: #1d3d2a; color: var(--good); }
 .tree-item.selected, .timeline-item.selected { background: #1d3d4e; }
 .muted { color: var(--muted); font-size: 13px; }
 

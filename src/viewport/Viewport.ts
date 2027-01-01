@@ -11,11 +11,22 @@ export interface ViewportPointer {
   ndc: THREE.Vector2;
   world: Vec3 | null;
   sketch: Vec2 | null;
+  originPlane: PlaneId | null;
   button: number;
   buttons: number;
   shift: boolean;
   alt: boolean;
+  clientX: number;
+  clientY: number;
+  pointerId: number;
 }
+
+type PlaneVisual = {
+  fill: THREE.Mesh;
+  border: THREE.LineLoop;
+  fillMaterial: THREE.MeshBasicMaterial;
+  borderMaterial: THREE.LineBasicMaterial;
+};
 
 export class Viewport {
   readonly renderer: THREE.WebGLRenderer;
@@ -28,8 +39,14 @@ export class Viewport {
   private readonly sketchGroup = new THREE.Group();
   private readonly previewGroup = new THREE.Group();
   private readonly helperGroup = new THREE.Group();
+  private readonly originPlanesGroup = new THREE.Group();
+  private readonly originPlanes = new Map<PlaneId, PlaneVisual>();
   private readonly raycaster = new THREE.Raycaster();
   private sketchPlane: THREE.Plane | null = null;
+  private originPlanesVisible = true;
+  private viewportHoveredPlane: PlaneId | null = null;
+  private browserHoveredPlane: PlaneId | null = null;
+  private selectedPlane: PlaneId | null = null;
   private animation = 0;
   private resizeObserver: ResizeObserver;
 
@@ -67,9 +84,19 @@ export class Viewport {
     key.position.set(80, -60, 140);
     const fill = new THREE.DirectionalLight(0x9ec4ff, 0.35);
     fill.position.set(-90, 70, 40);
-    this.scene.add(hemi, key, fill, this.helperGroup, this.bodiesGroup, this.sketchGroup, this.previewGroup);
+    this.scene.add(
+      hemi,
+      key,
+      fill,
+      this.helperGroup,
+      this.originPlanesGroup,
+      this.bodiesGroup,
+      this.sketchGroup,
+      this.previewGroup,
+    );
 
     this.buildHelpers();
+    this.buildOriginPlanes();
     this.bindEvents();
     this.resizeObserver = new ResizeObserver(() => this.resize());
     this.resizeObserver.observe(container);
@@ -82,8 +109,38 @@ export class Viewport {
   }
 
   setLeftButtonOrbit(enabled: boolean): void {
-    this.controls.mouseButtons.LEFT = enabled ? THREE.MOUSE.ROTATE : THREE.MOUSE.PAN;
+    this.controls.mouseButtons.LEFT = enabled ? THREE.MOUSE.ROTATE : (-1 as THREE.MOUSE);
     this.controls.enableRotate = true;
+  }
+
+  setOriginPlanesVisible(visible: boolean): void {
+    this.originPlanesVisible = visible;
+    this.refreshOriginPlaneAppearance();
+  }
+
+  setViewportHoveredPlane(plane: PlaneId | null): void {
+    this.viewportHoveredPlane = plane;
+    this.refreshOriginPlaneAppearance();
+  }
+
+  setBrowserHoveredPlane(plane: PlaneId | null): void {
+    this.browserHoveredPlane = plane;
+    this.refreshOriginPlaneAppearance();
+  }
+
+  setSelectedPlane(plane: PlaneId | null): void {
+    this.selectedPlane = plane;
+    this.refreshOriginPlaneAppearance();
+  }
+
+  highlightedPlane(): PlaneId | null {
+    return this.browserHoveredPlane ?? this.viewportHoveredPlane ?? this.selectedPlane;
+  }
+
+  planeHighlightColor(plane: PlaneId): number | null {
+    const visual = this.originPlanes.get(plane);
+    if (!visual || !visual.fill.visible) return null;
+    return visual.fillMaterial.color.getHex();
   }
 
   setBodies(bodies: BodyMesh[]): void {
@@ -167,12 +224,16 @@ export class Viewport {
       new THREE.Vector3(basis.normal.x, basis.normal.y, basis.normal.z),
       0,
     );
+    this.selectedPlane = plane;
+    this.viewportHoveredPlane = null;
+    this.setOriginPlanesVisible(false);
     this.lookAtPlane(plane);
   }
 
   exitSketch(): void {
     this.sketchPlane = null;
     this.clearPreview();
+    this.setOriginPlanesVisible(true);
   }
 
   setView(view: ViewName): void {
@@ -230,10 +291,14 @@ export class Viewport {
       ndc,
       world,
       sketch,
+      originPlane: this.sketchPlane ? null : this.pickOriginPlane(),
       button: event.button,
       buttons: event.buttons,
       shift: event.shiftKey,
       alt: event.altKey,
+      clientX: event.clientX,
+      clientY: event.clientY,
+      pointerId: event.pointerId,
     };
   }
 
@@ -282,6 +347,92 @@ export class Viewport {
       new THREE.MeshBasicMaterial({ color: 0xf0c14a }),
     );
     this.helperGroup.add(origin);
+  }
+
+  private buildOriginPlanes(): void {
+    const size = 160;
+    for (const plane of Object.keys(PLANES) as PlaneId[]) {
+      const basis = PLANES[plane];
+      const fillMaterial = new THREE.MeshBasicMaterial({
+        color: 0x6aa7c7,
+        transparent: true,
+        opacity: 0.14,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      const fill = new THREE.Mesh(new THREE.PlaneGeometry(size, size), fillMaterial);
+      fill.userData.planeId = plane;
+      fill.renderOrder = 1;
+
+      const borderMaterial = new THREE.LineBasicMaterial({
+        color: 0x8eb6cc,
+        transparent: true,
+        opacity: 0.85,
+      });
+      const half = size / 2;
+      const borderGeom = new THREE.BufferGeometry().setFromPoints([
+        new THREE.Vector3(-half, -half, 0),
+        new THREE.Vector3(half, -half, 0),
+        new THREE.Vector3(half, half, 0),
+        new THREE.Vector3(-half, half, 0),
+      ]);
+      const border = new THREE.LineLoop(borderGeom, borderMaterial);
+      border.renderOrder = 2;
+
+      const group = new THREE.Group();
+      const u = new THREE.Vector3(basis.u.x, basis.u.y, basis.u.z);
+      const v = new THREE.Vector3(basis.v.x, basis.v.y, basis.v.z);
+      const normal = new THREE.Vector3(basis.normal.x, basis.normal.y, basis.normal.z);
+      group.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(u, v, normal));
+      group.add(fill, border);
+      this.originPlanesGroup.add(group);
+      this.originPlanes.set(plane, { fill, border, fillMaterial, borderMaterial });
+    }
+    this.refreshOriginPlaneAppearance();
+  }
+
+  private pickOriginPlane(): PlaneId | null {
+    const meshes = [...this.originPlanes.values()]
+      .filter((visual) => visual.fill.visible)
+      .map((visual) => visual.fill);
+    if (meshes.length === 0) return null;
+    const hits = this.raycaster.intersectObjects(meshes, false);
+    const plane = hits[0]?.object.userData.planeId;
+    return plane === "XY" || plane === "XZ" || plane === "YZ" ? plane : null;
+  }
+
+  private refreshOriginPlaneAppearance(): void {
+    for (const [plane, visual] of this.originPlanes) {
+      const browserHover = this.browserHoveredPlane === plane;
+      const viewportHover = this.viewportHoveredPlane === plane;
+      const selected = this.selectedPlane === plane;
+      const visible = this.originPlanesVisible || browserHover;
+      visual.fill.visible = visible;
+      visual.border.visible = visible;
+      if (!visible) continue;
+
+      if (browserHover) {
+        visual.fillMaterial.color.setHex(0x3dcc6e);
+        visual.fillMaterial.opacity = 0.42;
+        visual.borderMaterial.color.setHex(0x6fe3a1);
+        visual.borderMaterial.opacity = 1;
+      } else if (selected) {
+        visual.fillMaterial.color.setHex(0x4cc3ff);
+        visual.fillMaterial.opacity = 0.28;
+        visual.borderMaterial.color.setHex(0x8fd4f5);
+        visual.borderMaterial.opacity = 1;
+      } else if (viewportHover) {
+        visual.fillMaterial.color.setHex(0x8fd4f5);
+        visual.fillMaterial.opacity = 0.24;
+        visual.borderMaterial.color.setHex(0xb7e4f7);
+        visual.borderMaterial.opacity = 1;
+      } else {
+        visual.fillMaterial.color.setHex(0x6aa7c7);
+        visual.fillMaterial.opacity = 0.14;
+        visual.borderMaterial.color.setHex(0x8eb6cc);
+        visual.borderMaterial.opacity = 0.85;
+      }
+    }
   }
 
   private buildSketchObject(sketch: Sketch, active: boolean): THREE.Object3D {
@@ -361,13 +512,20 @@ export class Viewport {
 
   private bindEvents(): void {
     this.canvas.addEventListener("pointerdown", (event) => {
+      this.canvas.setPointerCapture(event.pointerId);
       this.onPointerDown?.(this.pick(event));
     });
     this.canvas.addEventListener("pointermove", (event) => {
       this.onPointerMove?.(this.pick(event));
     });
     this.canvas.addEventListener("pointerup", (event) => {
+      if (this.canvas.hasPointerCapture(event.pointerId)) {
+        this.canvas.releasePointerCapture(event.pointerId);
+      }
       this.onPointerUp?.(this.pick(event));
+    });
+    this.canvas.addEventListener("pointerleave", () => {
+      this.setViewportHoveredPlane(null);
     });
     this.canvas.addEventListener("contextmenu", (event) => event.preventDefault());
   }
