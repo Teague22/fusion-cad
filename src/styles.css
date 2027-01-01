@@ -34,13 +34,13 @@ button, input, select { font: inherit; }
   grid-area: toolbar;
   display: flex;
   align-items: center;
-  gap: 16px;
-  padding: 0 14px;
+  gap: 10px;
+  padding: 0 10px;
   background: linear-gradient(#2a333d, #222a32);
   border-bottom: 1px solid var(--line);
 }
 
-.brand { display: flex; align-items: center; gap: 10px; min-width: 180px; }
+.brand { display: flex; align-items: center; gap: 10px; min-width: 150px; }
 .brand small { display: block; color: var(--muted); }
 .logo {
   width: 34px; height: 34px; border-radius: 8px;
@@ -48,8 +48,8 @@ button, input, select { font: inherit; }
   background: #16384a; color: #8fd4f5; font-weight: 700;
 }
 
-.tool-groups { display: flex; gap: 14px; flex: 1; overflow: auto; }
-.tool-group { display: flex; align-items: center; gap: 6px; }
+.tool-groups { display: flex; gap: 8px; flex: 1; overflow: auto; }
+.tool-group { display: flex; align-items: center; gap: 4px; }
 .tool-group span { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; margin-right: 4px; }
 .toolbar-end { display: flex; gap: 6px; }
 
@@ -58,8 +58,9 @@ button, input, select { font: inherit; }
   background: var(--panel-2);
   color: var(--text);
   border-radius: 6px;
-  padding: 6px 10px;
+  padding: 6px 8px;
   cursor: pointer;
+  white-space: nowrap;
 }
 .btn:hover { border-color: #4d6273; }
 .btn:disabled { opacity: 0.45; cursor: default; }

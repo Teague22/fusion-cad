@@ -87,13 +87,27 @@ export interface SphereFeature {
   origin: Vec3;
 }
 
+/**
+ * Imported triangle mesh used as a reference body.
+ * Geometry is stored in the project file so save/open works offline.
+ */
+export interface MeshFeature {
+  id: string;
+  type: "mesh";
+  name: string;
+  sourceName: string;
+  positions: number[];
+  indices: number[];
+}
+
 export type Feature =
   | SketchFeature
   | ExtrudeFeature
   | RevolveFeature
   | BoxFeature
   | CylinderFeature
-  | SphereFeature;
+  | SphereFeature
+  | MeshFeature;
 
 export type FeatureType = Feature["type"];
 

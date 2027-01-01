@@ -3,7 +3,7 @@ import opencascade from "replicad-opencascadejs";
 import wasmUrl from "replicad-opencascadejs/wasm?url";
 import { setOC } from "replicad";
 import type { KernelRequest, KernelResponse } from "./protocol";
-import { rebuildDocument } from "./rebuild";
+import { exportStepDocument, rebuildDocument } from "./rebuild";
 
 let ready: Promise<void> | null = null;
 
@@ -52,12 +52,28 @@ self.onmessage = async (event: MessageEvent<KernelRequest>) => {
         },
         transfer,
       );
+      return;
+    }
+    if (message.type === "export-step") {
+      await ensureReady();
+      const result = await exportStepDocument(message.document);
+      post(
+        {
+          type: "exported",
+          requestId: message.requestId,
+          filename: "export.step",
+          mime: "application/step",
+          bytes: result.bytes,
+          skippedMeshes: result.skippedMeshes,
+        },
+        [result.bytes],
+      );
     }
   } catch (error) {
     const text = error instanceof Error ? error.message : String(error);
     if (message.type === "init") {
       post({ type: "init-error", message: text });
-    } else if (message.type === "rebuild") {
+    } else if (message.type === "rebuild" || message.type === "export-step") {
       post({ type: "error", requestId: message.requestId, message: text });
     }
   }

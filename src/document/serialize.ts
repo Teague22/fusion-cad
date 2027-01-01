@@ -1,4 +1,15 @@
-import type { CadDocument } from "./types";
+import { downloadBlob, safeFilename } from "../io/download";
+import type { CadDocument, MeshFeature } from "./types";
+
+function isMeshFeature(value: unknown): value is MeshFeature {
+  if (!value || typeof value !== "object") return false;
+  const feature = value as Partial<MeshFeature>;
+  return (
+    feature.type === "mesh" &&
+    Array.isArray(feature.positions) &&
+    Array.isArray(feature.indices)
+  );
+}
 
 export function serializeDocument(doc: CadDocument): string {
   return JSON.stringify(doc, null, 2);
@@ -12,6 +23,11 @@ export function parseDocument(text: string): CadDocument {
   if (!Array.isArray(data.sketches) || !Array.isArray(data.features)) {
     throw new Error("Project file is missing sketches or features.");
   }
+  for (const feature of data.features) {
+    if ((feature as { type?: string }).type === "mesh" && !isMeshFeature(feature)) {
+      throw new Error("A mesh body in this project is missing triangle data.");
+    }
+  }
   return {
     format: "fusion-cad",
     version: 1,
@@ -24,13 +40,7 @@ export function parseDocument(text: string): CadDocument {
 
 export function downloadDocument(doc: CadDocument): void {
   const blob = new Blob([serializeDocument(doc)], { type: "application/json" });
-  const url = URL.createObjectURL(blob);
-  const anchor = window.document.createElement("a");
-  const safe = doc.name.replace(/[^\w.-]+/g, "_") || "untitled";
-  anchor.href = url;
-  anchor.download = `${safe}.fusioncad.json`;
-  anchor.click();
-  URL.revokeObjectURL(url);
+  downloadBlob(`${safeFilename(doc.name)}.fusioncad.json`, blob);
 }
 
 export async function readDocumentFile(file: File): Promise<CadDocument> {

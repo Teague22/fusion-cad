@@ -17,6 +17,8 @@ import type {
   WorkspaceMode,
 } from "../document/types";
 import { featureLabel } from "../features/registry";
+import { downloadBlob, safeFilename } from "../io/download";
+import { parseStl, writeAsciiStl, writeBinaryStl } from "../io/stl";
 import { KernelClient } from "../kernel/client";
 import type { BodyMesh } from "../kernel/protocol";
 import { dist, hitEntity } from "../sketch/geom";
@@ -76,6 +78,8 @@ export class App {
     (window as unknown as { fusionCad: unknown }).fusionCad = {
       status: () => this.root.querySelector("#status-text")?.textContent ?? "",
       bodies: () => this.bodies.length,
+      bodyNames: () => this.bodies.map((body) => body.name),
+      bodyKinds: () => this.bodies.map((body) => body.kind),
       planePointToClient: (u: number, v: number) => {
         const sketch = this.activeSketch();
         if (!sketch) return null;
@@ -133,6 +137,7 @@ export class App {
           <span>mm</span>
         </div>
         <input id="file-open" type="file" accept=".json,.fusioncad.json,application/json" hidden />
+        <input id="file-stl" type="file" accept=".stl,model/stl,application/sla" hidden />
       </div>
     `;
   }
@@ -179,6 +184,14 @@ export class App {
         toast(error instanceof Error ? error.message : String(error), "error");
       }
     });
+
+    const stlInput = this.root.querySelector("#file-stl") as HTMLInputElement;
+    stlInput.addEventListener("change", async () => {
+      const file = stlInput.files?.[0];
+      stlInput.value = "";
+      if (!file) return;
+      await this.importStlFile(file);
+    });
   }
 
   private bindViewport(): void {
@@ -198,6 +211,15 @@ export class App {
         break;
       case "save":
         this.saveProject();
+        break;
+      case "import-stl":
+        (this.root.querySelector("#file-stl") as HTMLInputElement).click();
+        break;
+      case "export-stl":
+        await this.exportStl();
+        break;
+      case "export-step":
+        await this.exportStep();
         break;
       case "undo":
         this.store.undo();
@@ -244,6 +266,104 @@ export class App {
     downloadDocument(this.store.doc);
     this.store.markClean();
     toast("Project downloaded");
+  }
+
+  private async importStlFile(file: File): Promise<void> {
+    try {
+      const parsed = parseStl(await file.arrayBuffer());
+      const base = file.name.replace(/\.stl$/i, "") || "Mesh";
+      this.store.commit((doc) => {
+        const name = nextName(
+          doc.features.map((feature) => feature.name),
+          base,
+        );
+        const id = createId("ft");
+        doc.features.push({
+          id,
+          type: "mesh",
+          name,
+          sourceName: file.name,
+          positions: Array.from(parsed.positions),
+          indices: Array.from(parsed.indices),
+        });
+        this.selectedFeatureId = id;
+      });
+      toast(`Imported ${file.name} (${parsed.triangleCount} triangles)`);
+    } catch (error) {
+      toast(error instanceof Error ? error.message : String(error), "error");
+    }
+  }
+
+  private solidBodies(): BodyMesh[] {
+    return this.bodies.filter((body) => body.kind === "solid");
+  }
+
+  private async exportStl(): Promise<void> {
+    const solids = this.solidBodies();
+    if (solids.length === 0) {
+      toast("There are no solid bodies to export.", "error");
+      return;
+    }
+    const result = await openFormDialog(
+      "Export STL",
+      [
+        {
+          name: "format",
+          label: "Format",
+          type: "select",
+          value: "binary",
+          options: [
+            { value: "binary", label: "Binary" },
+            { value: "ascii", label: "ASCII" },
+          ],
+        },
+      ],
+      "Export",
+    );
+    if (!result) return;
+    const meshes = solids.map((body) => ({
+      positions: body.positions,
+      indices: body.indices,
+    }));
+    const filename = `${safeFilename(this.store.doc.name)}.stl`;
+    if (result.format === "ascii") {
+      downloadBlob(filename, new Blob([writeAsciiStl(meshes, this.store.doc.name)], { type: "model/stl" }));
+    } else {
+      downloadBlob(filename, new Blob([writeBinaryStl(meshes)], { type: "model/stl" }));
+    }
+    const triangles = solids.reduce((sum, body) => sum + body.indices.length / 3, 0);
+    toast(`Exported STL (${triangles} triangles)`);
+  }
+
+  private async exportStep(): Promise<void> {
+    if (!this.kernelReady) {
+      toast("The geometry kernel is still loading.", "error");
+      return;
+    }
+    if (this.solidBodies().length === 0) {
+      toast("STEP export needs a B-rep solid body.", "error");
+      return;
+    }
+    this.setStatus("Exporting STEP…");
+    try {
+      const result = await this.kernel.exportStep(this.store.doc);
+      downloadBlob(
+        `${safeFilename(this.store.doc.name)}.step`,
+        new Blob([result.bytes], { type: "application/step" }),
+      );
+      if (result.skippedMeshes.length > 0) {
+        toast(`Exported STEP. Skipped mesh bodies: ${result.skippedMeshes.join(", ")}`);
+      } else {
+        toast("Exported STEP");
+      }
+      this.setStatus(
+        `${this.bodies.length} ${this.bodies.length === 1 ? "body" : "bodies"}`,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.setStatus(message);
+      toast(message, "error");
+    }
   }
 
   private async createSketch(): Promise<void> {
@@ -769,6 +889,9 @@ export class App {
           <button class="btn" data-action="new">New</button>
           <button class="btn" data-action="open">Open</button>
           <button class="btn" data-action="save">Save</button>
+          <button class="btn" data-action="import-stl">Import STL</button>
+          <button class="btn" data-action="export-stl">Export STL</button>
+          <button class="btn" data-action="export-step">Export STEP</button>
         </div>
         <div class="tool-group">
           <span>Sketch</span>
@@ -814,7 +937,12 @@ export class App {
       })
       .join("");
     const bodies = this.bodies
-      .map((body) => `<div class="tree-item static">${body.name}</div>`)
+      .map((body) => {
+        const feature = doc.features.find((item) => item.id === body.featureId);
+        const selected = feature?.id === this.selectedFeatureId ? "selected" : "";
+        const suffix = body.kind === "mesh" ? " <small>mesh</small>" : "";
+        return `<button class="tree-item ${selected}" data-select="${feature?.id ?? ""}">${body.name}${suffix}</button>`;
+      })
       .join("") || `<div class="muted">No bodies yet</div>`;
     tree.innerHTML = `
       <div class="tree-section">
@@ -856,10 +984,21 @@ export class App {
         <p class="muted">Orbit: left or right drag. Pan: middle drag. Zoom: wheel.</p>`;
       return;
     }
-    const rows = Object.entries(feature)
-      .filter(([key]) => key !== "id")
-      .map(([key, value]) => `<div class="prop"><span>${key}</span><strong>${typeof value === "object" ? JSON.stringify(value) : String(value)}</strong></div>`)
-      .join("");
+    const rows =
+      feature.type === "mesh"
+        ? [
+            ["type", "mesh"],
+            ["name", feature.name],
+            ["source", feature.sourceName],
+            ["triangles", String(feature.indices.length / 3)],
+            ["vertices", String(feature.positions.length / 3)],
+          ]
+            .map(([key, value]) => `<div class="prop"><span>${key}</span><strong>${value}</strong></div>`)
+            .join("")
+        : Object.entries(feature)
+            .filter(([key]) => key !== "id")
+            .map(([key, value]) => `<div class="prop"><span>${key}</span><strong>${typeof value === "object" ? JSON.stringify(value) : String(value)}</strong></div>`)
+            .join("");
     body.innerHTML = `${rows}<button class="btn danger" data-action="delete-selected">Delete feature</button>`;
   }
 
