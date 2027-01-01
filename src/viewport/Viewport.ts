@@ -15,6 +15,15 @@ export interface ViewportPointer {
   buttons: number;
   shift: boolean;
   alt: boolean;
+  clientX: number;
+  clientY: number;
+}
+
+export interface ViewportHighlight {
+  featureId: string | null;
+  sketchId: string | null;
+  entityId: string | null;
+  hoverFeatureId: string | null;
 }
 
 export class Viewport {
@@ -32,6 +41,14 @@ export class Viewport {
   private sketchPlane: THREE.Plane | null = null;
   private animation = 0;
   private resizeObserver: ResizeObserver;
+  private lastDoc: CadDocument | null = null;
+  private lastActiveSketchId: string | null = null;
+  private highlight: ViewportHighlight = {
+    featureId: null,
+    sketchId: null,
+    entityId: null,
+    hoverFeatureId: null,
+  };
 
   onPointerDown?: (event: ViewportPointer) => void;
   onPointerMove?: (event: ViewportPointer) => void;
@@ -101,6 +118,8 @@ export class Viewport {
       });
       const mesh = new THREE.Mesh(geometry, material);
       mesh.name = body.id;
+      mesh.userData.featureId = body.featureId;
+      mesh.userData.kind = body.kind;
 
       const edgeGeom = new THREE.BufferGeometry();
       edgeGeom.setAttribute("position", new THREE.BufferAttribute(body.edges, 3));
@@ -109,17 +128,56 @@ export class Viewport {
         new THREE.LineBasicMaterial({ color: 0x1a1f24 }),
       );
       const group = new THREE.Group();
+      group.userData.featureId = body.featureId;
       group.add(mesh, edges);
       this.bodiesGroup.add(group);
     }
+    this.applyBodyHighlight();
   }
 
   setDocumentSketches(doc: CadDocument, activeSketchId: string | null): void {
+    this.lastDoc = doc;
+    this.lastActiveSketchId = activeSketchId;
     this.clearGroup(this.sketchGroup);
     for (const sketch of doc.sketches) {
       if (!sketch.visible && sketch.id !== activeSketchId) continue;
-      this.sketchGroup.add(this.buildSketchObject(sketch, sketch.id === activeSketchId));
+      this.sketchGroup.add(
+        this.buildSketchObject(
+          sketch,
+          sketch.id === activeSketchId,
+          sketch.id === this.highlight.sketchId,
+          sketch.id === this.highlight.sketchId ? this.highlight.entityId : null,
+        ),
+      );
     }
+  }
+
+  setHighlight(highlight: Partial<ViewportHighlight>): void {
+    const previousSketch = this.highlight.sketchId;
+    const previousEntity = this.highlight.entityId;
+    this.highlight = { ...this.highlight, ...highlight };
+    this.applyBodyHighlight();
+    if (
+      this.lastDoc &&
+      (previousSketch !== this.highlight.sketchId || previousEntity !== this.highlight.entityId)
+    ) {
+      this.setDocumentSketches(this.lastDoc, this.lastActiveSketchId);
+    }
+  }
+
+  pickBody(clientX: number, clientY: number): string | null {
+    const rect = this.canvas.getBoundingClientRect();
+    const ndc = new THREE.Vector2(
+      ((clientX - rect.left) / rect.width) * 2 - 1,
+      -((clientY - rect.top) / rect.height) * 2 + 1,
+    );
+    this.raycaster.setFromCamera(ndc, this.camera);
+    const meshes: THREE.Object3D[] = [];
+    this.bodiesGroup.traverse((obj) => {
+      if ((obj as THREE.Mesh).isMesh) meshes.push(obj);
+    });
+    const hit = this.raycaster.intersectObjects(meshes, false)[0];
+    return (hit?.object.userData.featureId as string | undefined) ?? null;
   }
 
   setPreview(points: Vec3[], closed = false): void {
@@ -234,6 +292,8 @@ export class Viewport {
       buttons: event.buttons,
       shift: event.shiftKey,
       alt: event.altKey,
+      clientX: event.clientX,
+      clientY: event.clientY,
     };
   }
 
@@ -284,25 +344,54 @@ export class Viewport {
     this.helperGroup.add(origin);
   }
 
-  private buildSketchObject(sketch: Sketch, active: boolean): THREE.Object3D {
-    const group = new THREE.Group();
-    const color = active ? 0x6fe3a1 : 0xd7b15a;
-    const material = new THREE.LineBasicMaterial({ color });
+  private applyBodyHighlight(): void {
+    for (const group of this.bodiesGroup.children) {
+      const featureId = group.userData.featureId as string | undefined;
+      const selected = Boolean(featureId && featureId === this.highlight.featureId);
+      const hovered = Boolean(featureId && featureId === this.highlight.hoverFeatureId && !selected);
+      const mesh = group.children.find((child) => (child as THREE.Mesh).isMesh) as THREE.Mesh | undefined;
+      const edges = group.children.find((child) => (child as THREE.LineSegments).isLineSegments) as
+        | THREE.LineSegments
+        | undefined;
+      if (mesh) {
+        const material = mesh.material as THREE.MeshStandardMaterial;
+        const kind = mesh.userData.kind as BodyMesh["kind"];
+        material.color.set(kind === "mesh" ? 0xd7b15a : 0xc5ced6);
+        material.emissive.set(selected ? 0x1d6f9c : hovered ? 0x16384a : 0x000000);
+        material.emissiveIntensity = selected ? 0.55 : hovered ? 0.28 : 0;
+      }
+      if (edges) {
+        const material = edges.material as THREE.LineBasicMaterial;
+        material.color.set(selected ? 0x4cc3ff : hovered ? 0x8fd4f5 : 0x1a1f24);
+      }
+    }
+  }
 
-    const addPolyline = (pts: Vec3[], close = false) => {
+  private buildSketchObject(
+    sketch: Sketch,
+    active: boolean,
+    selected: boolean,
+    selectedEntityId: string | null,
+  ): THREE.Object3D {
+    const group = new THREE.Group();
+    const baseColor = selected ? 0x4cc3ff : active ? 0x6fe3a1 : 0xd7b15a;
+
+    const addPolyline = (pts: Vec3[], color: number, close = false) => {
       const arr = pts.flatMap((p) => [p.x, p.y, p.z]);
       if (close && pts.length) arr.push(pts[0].x, pts[0].y, pts[0].z);
       const geometry = new THREE.BufferGeometry();
       geometry.setAttribute("position", new THREE.Float32BufferAttribute(arr, 3));
-      group.add(new THREE.Line(geometry, material));
+      group.add(new THREE.Line(geometry, new THREE.LineBasicMaterial({ color })));
     };
 
     for (const entity of sketch.entities) {
+      const color = entity.id === selectedEntityId ? 0x7ad7ff : baseColor;
       if (entity.type === "line") {
-        addPolyline([planeToWorld(sketch.plane, entity.a), planeToWorld(sketch.plane, entity.b)]);
+        addPolyline([planeToWorld(sketch.plane, entity.a), planeToWorld(sketch.plane, entity.b)], color);
       } else if (entity.type === "rectangle") {
         addPolyline(
           rectangleCorners(entity).map((p) => planeToWorld(sketch.plane, p)),
+          color,
           true,
         );
       } else {
@@ -316,7 +405,7 @@ export class Viewport {
             }),
           );
         }
-        addPolyline(pts);
+        addPolyline(pts, color);
       }
     }
 

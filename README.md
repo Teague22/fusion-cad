@@ -6,7 +6,8 @@ This repository currently contains the first usable foundation: a Fusion-like wo
 
 ## What works now
 
-- Desktop-style workspace: top toolbar, left browser, central 3D viewport, right properties panel, bottom feature timeline
+- Desktop-style workspace: grouped command ribbon, left browser, central 3D viewport, right properties panel, bottom feature timeline
+- Keyboard shortcuts for existing tools, plus selection highlighting in the viewport, browser, and timeline
 - Viewport navigation: orbit, pan, zoom, named views, fit, XY grid, origin axes
 - Sketching on XY, XZ, or YZ: line, rectangle, circle, grid/point snap, basic driving dimensions
 - Solid features from closed sketch profiles: extrude (normal / reverse / symmetric) and revolve
@@ -68,8 +69,15 @@ The site is then served at [https://teague22.github.io/fusion-cad/](https://teag
 4. Optional: **Dimension** a line, rectangle, or circle and type a value.
 5. **Finish Sketch** (or Enter).
 6. **Extrude** or **Revolve**. Select the sketch in the browser or timeline first if you have more than one.
-7. Orbit with left or right drag, pan with middle drag, zoom with the wheel.
+7. Orbit with left or right drag, pan with middle drag, zoom with the wheel. Click a body in the viewport to select it.
 8. **Export STL** or **Export STEP** to download the current solids. **Import STL** adds a mesh reference body.
+9. Press **?** for the shortcut list.
+
+## Keyboard shortcuts
+
+Model workspace: `Ctrl+N` new, `Ctrl+O` open, `Ctrl+S` save, `Ctrl+Z` undo, `Ctrl+Y` redo, `S` sketch, `E` extrude, `R` revolve, `B` box, `C` cylinder, `O` sphere, `Ctrl+I` import STL, `Ctrl+E` export STL, `Ctrl+Shift+E` export STEP, `F` fit, `Delete` delete selected.
+
+Sketch workspace: `V` select, `L` line, `R` rectangle, `C` circle, `D` dimension, `Enter` finish, `Esc` cancel the current draft or return to Select.
 
 ## Import, export, and project files
 
