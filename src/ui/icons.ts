@@ -25,7 +25,7 @@ export const ICONS = {
   cancel: svg('<path d="M6 6l12 12M18 6 6 18"/>'),
   fit: svg('<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>'),
   origin: svg('<circle cx="12" cy="12" r="2"/><path d="M12 3v4M12 17v4M3 12h4M17 12h4"/>'),
-  plane: svg('<path d="M4 16 12 6l8 10z"/>'),
+  plane: svg('<path d="M4 15h16l-3-6H7z"/><path d="M7 9 9 6h8l3 3"/>'),
   body: svg('<path d="M5 8 12 4l7 4v8l-7 4-7-4z"/>'),
   mesh: svg('<path d="M4 7h16v10H4z"/><path d="M4 12h16M12 7v10"/>'),
   chevron: svg('<path d="M8 10l4 4 4-4"/>'),

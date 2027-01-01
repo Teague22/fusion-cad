@@ -356,9 +356,9 @@ export class Viewport {
       if (mesh) {
         const material = mesh.material as THREE.MeshStandardMaterial;
         const kind = mesh.userData.kind as BodyMesh["kind"];
-        material.color.set(kind === "mesh" ? 0xd7b15a : 0xc5ced6);
-        material.emissive.set(selected ? 0x1d6f9c : hovered ? 0x16384a : 0x000000);
-        material.emissiveIntensity = selected ? 0.55 : hovered ? 0.28 : 0;
+        material.color.set(selected ? (kind === "mesh" ? 0xf0d48a : 0x9fd4f2) : kind === "mesh" ? 0xd7b15a : 0xc5ced6);
+        material.emissive.set(selected ? 0x2b8fc4 : hovered ? 0x1a4d68 : 0x000000);
+        material.emissiveIntensity = selected ? 0.72 : hovered ? 0.32 : 0;
       }
       if (edges) {
         const material = edges.material as THREE.LineBasicMaterial;
