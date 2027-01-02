@@ -1258,6 +1258,14 @@ export class App {
     body.innerHTML = `${rows}${editable}<button class="btn danger" data-action="delete-selected">Delete feature</button>`;
   }
 
+  private bodyDisplayName(bodyId: string): string {
+    return (
+      this.bodies.find((body) => body.id === bodyId)?.name ??
+      this.store.doc.features.find((feature) => feature.id === bodyId)?.name ??
+      bodyId
+    );
+  }
+
   private formatInspectorValue(key: string, value: unknown): string {
     if (key === "edges") {
       if (value === "all") return "All edges";
@@ -1268,12 +1276,10 @@ export class App {
       if (Array.isArray(value)) return `${value.length} face${value.length === 1 ? "" : "s"}`;
     }
     if (key === "toolBodyIds" && Array.isArray(value)) {
-      return value
-        .map((id) => this.bodies.find((body) => body.id === id)?.name ?? String(id))
-        .join(", ");
+      return value.map((id) => this.bodyDisplayName(String(id))).join(", ");
     }
     if (key === "targetBodyId" && typeof value === "string") {
-      return this.bodies.find((body) => body.id === value)?.name ?? value;
+      return this.bodyDisplayName(value);
     }
     if (value && typeof value === "object") return JSON.stringify(value);
     return String(value);
