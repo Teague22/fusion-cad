@@ -22,7 +22,7 @@ button, input, select { font: inherit; }
   height: 100%;
   display: grid;
   grid-template-columns: 240px 1fr 240px;
-  grid-template-rows: 64px 1fr 92px 28px;
+  grid-template-rows: auto 1fr 92px 28px;
   grid-template-areas:
     "toolbar toolbar toolbar"
     "browser viewport inspector"
@@ -35,7 +35,8 @@ button, input, select { font: inherit; }
   display: flex;
   align-items: center;
   gap: 16px;
-  padding: 0 14px;
+  min-height: 64px;
+  padding: 8px 14px;
   background: linear-gradient(#2a333d, #222a32);
   border-bottom: 1px solid var(--line);
 }
@@ -48,8 +49,8 @@ button, input, select { font: inherit; }
   background: #16384a; color: #8fd4f5; font-weight: 700;
 }
 
-.tool-groups { display: flex; gap: 14px; flex: 1; overflow: auto; }
-.tool-group { display: flex; align-items: center; gap: 6px; }
+.tool-groups { display: flex; flex-wrap: wrap; gap: 10px 14px; flex: 1; overflow: visible; }
+.tool-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .tool-group span { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; margin-right: 4px; }
 .toolbar-end { display: flex; gap: 6px; }
 
@@ -141,6 +142,10 @@ button, input, select { font: inherit; }
 
 .prop { display: flex; justify-content: space-between; gap: 8px; padding: 6px 0; border-bottom: 1px solid #2a343d; font-size: 13px; }
 .prop span { color: var(--muted); }
+.prop strong { overflow-wrap: anywhere; text-align: right; }
+.inspector .field { margin: 10px 0; }
+.inspector .field.check { display: flex; align-items: center; gap: 8px; color: var(--text); }
+.inspector-actions { display: flex; gap: 8px; margin-top: 12px; }
 
 .modal-overlay {
   position: fixed; inset: 0; background: rgba(0,0,0,0.45);

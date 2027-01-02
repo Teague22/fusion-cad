@@ -8,11 +8,15 @@ import {
 } from "../document/serialize";
 import { DocumentStore } from "../document/store";
 import type {
+  BooleanOperation,
   CadDocument,
+  EdgeRef,
+  FaceRef,
   PlaneId,
   Sketch,
   SketchEntity,
   SketchTool,
+  SolidCommand,
   Vec2,
   WorkspaceMode,
 } from "../document/types";
@@ -43,6 +47,16 @@ export class App {
   private lineChainStart: Vec2 | null = null;
   private hover: Vec2 | null = null;
   private rebuildToken = 0;
+  private solidCommand: SolidCommand | null = null;
+  private commandBodyId: string | null = null;
+  private commandToolIds: string[] = [];
+  private commandEdges: EdgeRef[] = [];
+  private commandFaces: FaceRef[] = [];
+  private commandAllEdges = false;
+  private commandClosedShell = false;
+  private commandValue = 2;
+  private commandBooleanOp: BooleanOperation = "join";
+  private commandKeepTools = false;
 
   private readonly root: HTMLElement;
 
@@ -76,10 +90,27 @@ export class App {
     (window as unknown as { fusionCad: unknown }).fusionCad = {
       status: () => this.root.querySelector("#status-text")?.textContent ?? "",
       bodies: () => this.bodies.length,
+      bodyInfo: () =>
+        this.bodies.map((body) => ({
+          id: body.id,
+          name: body.name,
+          edges: body.topology.edges.length,
+          faces: body.topology.faces.length,
+        })),
+      warnings: () => this.warnings,
+      features: () => this.store.doc.features.map((feature) => feature.type),
       planePointToClient: (u: number, v: number) => {
         const sketch = this.activeSketch();
         if (!sketch) return null;
         return this.viewport.worldToClient(planeToWorld(sketch.plane, { x: u, y: v }));
+      },
+      edgeClientPoint: (bodyIndex: number, edgeIndex: number) => {
+        const edge = this.bodies[bodyIndex]?.topology.edges[edgeIndex];
+        return edge ? this.viewport.worldToClient(edge.midpoint) : null;
+      },
+      faceClientPoint: (bodyIndex: number, faceIndex: number) => {
+        const face = this.bodies[bodyIndex]?.topology.faces[faceIndex];
+        return face ? this.viewport.worldToClient(face.center) : null;
       },
     };
   }
@@ -145,6 +176,7 @@ export class App {
       if (target.dataset.view) this.viewport.setView(target.dataset.view as never);
       if (target.dataset.tool) this.setSketchTool(target.dataset.tool as SketchTool);
       if (target.dataset.select) this.selectFeature(target.dataset.select);
+      if (target.dataset.body) this.onBodyChosen(target.dataset.body);
     });
 
     window.addEventListener("keydown", (event) => {
@@ -159,10 +191,29 @@ export class App {
         event.preventDefault();
         this.saveProject();
       } else if (event.key === "Escape") {
-        this.cancelDraft();
+        if (this.solidCommand) this.cancelSolidCommand();
+        else this.cancelDraft();
       } else if (event.key === "Enter" && this.mode === "sketch") {
         this.finishSketch();
+      } else if (event.key === "Enter" && this.solidCommand) {
+        this.applySolidCommand();
       }
+    });
+
+    this.root.addEventListener("change", (event) => {
+      const target = event.target as HTMLInputElement | HTMLSelectElement;
+      if (!target.dataset.commandField) return;
+      this.readCommandFields();
+      if (target.dataset.commandField === "body") {
+        this.commandEdges = [];
+        this.commandFaces = [];
+        this.syncSelectionHighlights();
+        this.refreshChrome();
+      }
+    });
+    this.root.addEventListener("input", (event) => {
+      const target = event.target as HTMLInputElement;
+      if (target.dataset.commandField) this.readCommandFields();
     });
 
     const fileInput = this.root.querySelector("#file-open") as HTMLInputElement;
@@ -185,11 +236,13 @@ export class App {
     this.viewport.onPointerDown = (pointer) => this.onPointerDown(pointer);
     this.viewport.onPointerMove = (pointer) => this.onPointerMove(pointer);
     this.viewport.onPointerUp = () => undefined;
+    this.viewport.onPick = (pick) => this.onSolidPick(pick);
   }
 
   private async handleAction(action: string): Promise<void> {
     switch (action) {
       case "new":
+        this.cancelSolidCommand();
         this.exitSketch(false);
         this.store.replace(createEmptyDocument(), true);
         break;
@@ -232,8 +285,41 @@ export class App {
       case "sphere":
         await this.createSphere();
         break;
+      case "fillet":
+        this.beginSolidCommand("fillet");
+        break;
+      case "chamfer":
+        this.beginSolidCommand("chamfer");
+        break;
+      case "shell":
+        this.beginSolidCommand("shell");
+        break;
+      case "boolean":
+        this.beginSolidCommand("boolean");
+        break;
+      case "apply-solid":
+        this.applySolidCommand();
+        break;
+      case "cancel-solid":
+        this.cancelSolidCommand();
+        break;
+      case "select-all-edges":
+        this.commandAllEdges = true;
+        this.commandEdges = [];
+        this.refreshChrome();
+        this.syncSelectionHighlights();
+        break;
+      case "closed-shell":
+        this.commandClosedShell = !this.commandClosedShell;
+        if (this.commandClosedShell) this.commandFaces = [];
+        this.refreshChrome();
+        this.syncSelectionHighlights();
+        break;
       case "delete-selected":
         this.deleteSelected();
+        break;
+      case "update-selected":
+        this.updateSelectedFeature();
         break;
       default:
         break;
@@ -350,6 +436,7 @@ export class App {
   }
 
   private onPointerDown(pointer: ViewportPointer): void {
+    if (this.solidCommand) return;
     if (this.mode !== "sketch" || pointer.button !== 0) return;
     const sketch = this.activeSketch();
     const point = this.sketchPointFromPointer(pointer);
@@ -682,6 +769,277 @@ export class App {
     });
   }
 
+  private beginSolidCommand(command: SolidCommand): void {
+    if (this.mode === "sketch") this.finishSketch();
+    if (this.bodies.length === 0) {
+      toast("Create a solid body first.", "error");
+      return;
+    }
+    if (command === "boolean" && this.bodies.length < 2) {
+      toast("Combine needs at least two bodies.", "error");
+      return;
+    }
+    this.solidCommand = command;
+    this.commandBodyId =
+      command === "boolean"
+        ? null
+        : this.bodies.length === 1
+          ? this.bodies[0].id
+          : this.selectedBodyId();
+    this.commandToolIds = [];
+    this.commandEdges = [];
+    this.commandFaces = [];
+    this.commandAllEdges = false;
+    this.commandClosedShell = false;
+    this.commandValue = command === "shell" ? 2 : 2;
+    this.commandBooleanOp = "join";
+    this.commandKeepTools = false;
+    const mode = command === "fillet" || command === "chamfer" ? "edge" : command === "shell" ? "face" : "body";
+    this.viewport.setSelectionMode(mode);
+    this.viewport.setLeftButtonOrbit(false);
+    this.refreshChrome();
+    this.syncSelectionHighlights();
+  }
+
+  private cancelSolidCommand(): void {
+    if (!this.solidCommand) return;
+    this.solidCommand = null;
+    this.commandBodyId = null;
+    this.commandToolIds = [];
+    this.commandEdges = [];
+    this.commandFaces = [];
+    this.viewport.setSelectionMode("none");
+    this.viewport.setLeftButtonOrbit(true);
+    this.viewport.setSelectionHighlights({});
+    this.refreshChrome();
+  }
+
+  private selectedBodyId(): string | null {
+    if (!this.selectedFeatureId) return this.bodies.at(-1)?.id ?? null;
+    const body = this.bodies.find(
+      (item) => item.id === this.selectedFeatureId || item.featureId === this.selectedFeatureId,
+    );
+    return body?.id ?? this.bodies.at(-1)?.id ?? null;
+  }
+
+  private onBodyChosen(bodyId: string): void {
+    if (this.solidCommand === "boolean") {
+      this.pickBooleanBody(bodyId);
+      return;
+    }
+    if (this.solidCommand) {
+      this.commandBodyId = bodyId;
+      this.commandEdges = [];
+      this.commandFaces = [];
+      this.refreshChrome();
+      this.syncSelectionHighlights();
+    }
+  }
+
+  private pickBooleanBody(bodyId: string): void {
+    if (!this.commandBodyId) {
+      this.commandBodyId = bodyId;
+    } else if (bodyId === this.commandBodyId) {
+      this.commandBodyId = this.commandToolIds.shift() ?? null;
+    } else if (this.commandToolIds.includes(bodyId)) {
+      this.commandToolIds = this.commandToolIds.filter((id) => id !== bodyId);
+    } else {
+      this.commandToolIds.push(bodyId);
+    }
+    this.refreshChrome();
+    this.syncSelectionHighlights();
+  }
+
+  private onSolidPick(pick: { bodyId: string; kind: string; edge?: EdgeRef; face?: FaceRef }): void {
+    if (!this.solidCommand) return;
+    this.readCommandFields();
+    if (this.solidCommand === "boolean") {
+      this.pickBooleanBody(pick.bodyId);
+      return;
+    }
+    if (this.commandBodyId && pick.bodyId !== this.commandBodyId) {
+      this.commandBodyId = pick.bodyId;
+      this.commandEdges = [];
+      this.commandFaces = [];
+    } else if (!this.commandBodyId) {
+      this.commandBodyId = pick.bodyId;
+    }
+    if ((this.solidCommand === "fillet" || this.solidCommand === "chamfer") && pick.edge) {
+      this.commandAllEdges = false;
+      const exists = this.commandEdges.some(
+        (edge) =>
+          Math.hypot(
+            edge.midpoint.x - pick.edge!.midpoint.x,
+            edge.midpoint.y - pick.edge!.midpoint.y,
+            edge.midpoint.z - pick.edge!.midpoint.z,
+          ) < 1e-4,
+      );
+      this.commandEdges = exists
+        ? this.commandEdges.filter(
+            (edge) =>
+              Math.hypot(
+                edge.midpoint.x - pick.edge!.midpoint.x,
+                edge.midpoint.y - pick.edge!.midpoint.y,
+                edge.midpoint.z - pick.edge!.midpoint.z,
+              ) >= 1e-4,
+          )
+        : [...this.commandEdges, pick.edge];
+    }
+    if (this.solidCommand === "shell" && pick.face) {
+      this.commandClosedShell = false;
+      const exists = this.commandFaces.some(
+        (face) =>
+          Math.hypot(
+            face.center.x - pick.face!.center.x,
+            face.center.y - pick.face!.center.y,
+            face.center.z - pick.face!.center.z,
+          ) < 1e-4,
+      );
+      this.commandFaces = exists
+        ? this.commandFaces.filter(
+            (face) =>
+              Math.hypot(
+                face.center.x - pick.face!.center.x,
+                face.center.y - pick.face!.center.y,
+                face.center.z - pick.face!.center.z,
+              ) >= 1e-4,
+          )
+        : [...this.commandFaces, pick.face];
+    }
+    this.refreshChrome();
+    this.syncSelectionHighlights();
+  }
+
+  private readCommandFields(): void {
+    const body = this.root.querySelector("[data-command-field='body']") as HTMLSelectElement | null;
+    if (body) this.commandBodyId = body.value;
+    const value = this.root.querySelector("[data-command-field='value']") as HTMLInputElement | null;
+    if (value) this.commandValue = Number(value.value);
+    const operation = this.root.querySelector("[data-command-field='operation']") as HTMLSelectElement | null;
+    if (operation) this.commandBooleanOp = operation.value as BooleanOperation;
+    const keep = this.root.querySelector("[data-command-field='keepTools']") as HTMLInputElement | null;
+    if (keep) this.commandKeepTools = keep.checked;
+  }
+
+  private applySolidCommand(): void {
+    this.readCommandFields();
+    const command = this.solidCommand;
+    if (!command) return;
+    if (!this.commandBodyId) {
+      toast("Select a target body.", "error");
+      return;
+    }
+    if (command === "fillet" || command === "chamfer") {
+      if (!this.commandAllEdges && this.commandEdges.length === 0) {
+        toast("Select one or more edges, or choose All edges.", "error");
+        return;
+      }
+      if (!(this.commandValue > 0)) {
+        toast(command === "fillet" ? "Fillet radius must be greater than zero." : "Chamfer distance must be greater than zero.", "error");
+        return;
+      }
+    }
+    if (command === "shell") {
+      if (!this.commandClosedShell && this.commandFaces.length === 0) {
+        toast("Select one or more faces to open, or choose Closed shell.", "error");
+        return;
+      }
+      if (!(this.commandValue > 0)) {
+        toast("Shell thickness must be greater than zero.", "error");
+        return;
+      }
+    }
+    if (command === "boolean" && this.commandToolIds.length === 0) {
+      toast("Select at least one tool body.", "error");
+      return;
+    }
+
+    this.store.commit((doc) => {
+      const id = createId("ft");
+      if (command === "fillet") {
+        doc.features.push({
+          id,
+          type: "fillet",
+          name: nextName(doc.features.map((f) => f.name), "Fillet"),
+          targetBodyId: this.commandBodyId!,
+          radius: this.commandValue,
+          edges: this.commandAllEdges ? "all" : this.commandEdges,
+        });
+      } else if (command === "chamfer") {
+        doc.features.push({
+          id,
+          type: "chamfer",
+          name: nextName(doc.features.map((f) => f.name), "Chamfer"),
+          targetBodyId: this.commandBodyId!,
+          distance: this.commandValue,
+          edges: this.commandAllEdges ? "all" : this.commandEdges,
+        });
+      } else if (command === "shell") {
+        doc.features.push({
+          id,
+          type: "shell",
+          name: nextName(doc.features.map((f) => f.name), "Shell"),
+          targetBodyId: this.commandBodyId!,
+          thickness: this.commandValue,
+          faces: this.commandClosedShell ? "closed" : this.commandFaces,
+        });
+      } else {
+        const labels = { join: "Join", cut: "Cut", intersect: "Intersect" };
+        doc.features.push({
+          id,
+          type: "boolean",
+          name: nextName(doc.features.map((f) => f.name), labels[this.commandBooleanOp]),
+          operation: this.commandBooleanOp,
+          targetBodyId: this.commandBodyId!,
+          toolBodyIds: [...this.commandToolIds],
+          keepTools: this.commandKeepTools,
+        });
+      }
+      this.selectedFeatureId = id;
+    });
+    this.cancelSolidCommand();
+  }
+
+  private updateSelectedFeature(): void {
+    const feature = this.store.doc.features.find((item) => item.id === this.selectedFeatureId);
+    if (!feature) return;
+    const input = this.root.querySelector("[data-edit-field='value']") as HTMLInputElement | null;
+    if (!input) return;
+    const value = Number(input.value);
+    if (!(value > 0)) {
+      toast("Value must be greater than zero.", "error");
+      return;
+    }
+    this.store.commit((doc) => {
+      const live = doc.features.find((item) => item.id === feature.id);
+      if (!live) return;
+      if (live.type === "fillet") live.radius = value;
+      if (live.type === "chamfer") live.distance = value;
+      if (live.type === "shell") live.thickness = value;
+    });
+  }
+
+  private syncSelectionHighlights(): void {
+    if (!this.solidCommand) {
+      this.viewport.setSelectionHighlights({});
+      return;
+    }
+    if (this.solidCommand === "boolean") {
+      this.viewport.setSelectionHighlights({
+        bodies: [this.commandBodyId, ...this.commandToolIds].filter((id): id is string => Boolean(id)),
+      });
+      this.viewport.setBodies(this.bodies);
+      return;
+    }
+    const bodyId = this.commandBodyId;
+    this.viewport.setSelectionHighlights({
+      bodies: bodyId ? [bodyId] : [],
+      edges: bodyId ? this.commandEdges.map((edge) => ({ bodyId, edge })) : [],
+      faces: bodyId ? this.commandFaces.map((face) => ({ bodyId, face })) : [],
+    });
+    this.viewport.setBodies(this.bodies);
+  }
+
   private deleteSelected(): void {
     if (!this.selectedFeatureId) return;
     const feature = this.store.doc.features.find((item) => item.id === this.selectedFeatureId);
@@ -721,13 +1079,18 @@ export class App {
       const result = await this.kernel.rebuild(this.store.doc);
       if (token !== this.rebuildToken) return;
       this.bodies = result.bodies;
+      const previousWarning = this.warnings[0];
       this.warnings = result.warnings;
       this.viewport.setBodies(this.bodies);
+      this.syncSelectionHighlights();
       this.refreshChrome();
       this.setStatus(
         this.warnings[0] ??
           `${this.bodies.length} ${this.bodies.length === 1 ? "body" : "bodies"}`,
       );
+      if (this.warnings[0] && this.warnings[0] !== previousWarning) {
+        toast(this.warnings[0], "error");
+      }
     } catch (error) {
       if (token !== this.rebuildToken) return;
       const message = error instanceof Error ? error.message : String(error);
@@ -782,6 +1145,13 @@ export class App {
           <button class="btn" data-action="cylinder">Cylinder</button>
           <button class="btn" data-action="sphere">Sphere</button>
         </div>
+        <div class="tool-group">
+          <span>Modify</span>
+          <button class="btn ${this.solidCommand === "fillet" ? "active" : ""}" data-action="fillet">Fillet</button>
+          <button class="btn ${this.solidCommand === "chamfer" ? "active" : ""}" data-action="chamfer">Chamfer</button>
+          <button class="btn ${this.solidCommand === "shell" ? "active" : ""}" data-action="shell">Shell</button>
+          <button class="btn ${this.solidCommand === "boolean" ? "active" : ""}" data-action="boolean">Combine</button>
+        </div>
       `;
     }
 
@@ -795,6 +1165,17 @@ export class App {
       const sketch = this.activeSketch();
       banner.classList.remove("hidden");
       banner.textContent = `${sketch?.name ?? "Sketch"} on ${sketch?.plane ?? ""} · grid ${GRID} mm · Enter to finish`;
+    } else if (this.solidCommand === "fillet" || this.solidCommand === "chamfer") {
+      banner.classList.remove("hidden");
+      banner.textContent = `${this.solidCommand === "fillet" ? "Fillet" : "Chamfer"}: click edges, set the ${this.solidCommand === "fillet" ? "radius" : "distance"}, then Apply`;
+    } else if (this.solidCommand === "shell") {
+      banner.classList.remove("hidden");
+      banner.textContent = "Shell: click faces to open, set thickness, then Apply";
+    } else if (this.solidCommand === "boolean") {
+      banner.classList.remove("hidden");
+      banner.textContent = this.commandBodyId
+        ? "Combine: click tool bodies, choose join/cut/intersect, then Apply"
+        : "Combine: click the target body first, then the tool bodies";
     } else {
       banner.classList.add("hidden");
     }
@@ -814,7 +1195,11 @@ export class App {
       })
       .join("");
     const bodies = this.bodies
-      .map((body) => `<div class="tree-item static">${body.name}</div>`)
+      .map((body) => {
+        const selected =
+          body.id === this.commandBodyId || this.commandToolIds.includes(body.id) ? "selected" : "";
+        return `<button class="tree-item ${selected}" data-body="${body.id}">${body.name}</button>`;
+      })
       .join("") || `<div class="muted">No bodies yet</div>`;
     tree.innerHTML = `
       <div class="tree-section">
@@ -850,6 +1235,10 @@ export class App {
 
   private renderInspector(): void {
     const body = this.root.querySelector("#inspector-body")!;
+    if (this.solidCommand) {
+      body.innerHTML = this.commandInspectorHtml();
+      return;
+    }
     const feature = this.store.doc.features.find((item) => item.id === this.selectedFeatureId);
     if (!feature) {
       body.innerHTML = `<p class="muted">Select a timeline feature to inspect it. Click a sketch in the browser to edit it.</p>
@@ -858,9 +1247,96 @@ export class App {
     }
     const rows = Object.entries(feature)
       .filter(([key]) => key !== "id")
-      .map(([key, value]) => `<div class="prop"><span>${key}</span><strong>${typeof value === "object" ? JSON.stringify(value) : String(value)}</strong></div>`)
+      .map(([key, value]) => `<div class="prop"><span>${key}</span><strong>${this.formatInspectorValue(key, value)}</strong></div>`)
       .join("");
-    body.innerHTML = `${rows}<button class="btn danger" data-action="delete-selected">Delete feature</button>`;
+    const editable =
+      feature.type === "fillet" || feature.type === "chamfer" || feature.type === "shell"
+        ? `<label class="field"><span>${feature.type === "fillet" ? "Radius" : feature.type === "chamfer" ? "Distance" : "Thickness"} (mm)</span>
+            <input data-edit-field="value" type="number" step="0.1" value="${feature.type === "fillet" ? feature.radius : feature.type === "chamfer" ? feature.distance : feature.thickness}" /></label>
+           <button class="btn" data-action="update-selected">Update</button>`
+        : "";
+    body.innerHTML = `${rows}${editable}<button class="btn danger" data-action="delete-selected">Delete feature</button>`;
+  }
+
+  private bodyDisplayName(bodyId: string): string {
+    return (
+      this.bodies.find((body) => body.id === bodyId)?.name ??
+      this.store.doc.features.find((feature) => feature.id === bodyId)?.name ??
+      bodyId
+    );
+  }
+
+  private formatInspectorValue(key: string, value: unknown): string {
+    if (key === "edges") {
+      if (value === "all") return "All edges";
+      if (Array.isArray(value)) return `${value.length} edge${value.length === 1 ? "" : "s"}`;
+    }
+    if (key === "faces") {
+      if (value === "closed") return "Closed shell";
+      if (Array.isArray(value)) return `${value.length} face${value.length === 1 ? "" : "s"}`;
+    }
+    if (key === "toolBodyIds" && Array.isArray(value)) {
+      return value.map((id) => this.bodyDisplayName(String(id))).join(", ");
+    }
+    if (key === "targetBodyId" && typeof value === "string") {
+      return this.bodyDisplayName(value);
+    }
+    if (value && typeof value === "object") return JSON.stringify(value);
+    return String(value);
+  }
+
+  private commandInspectorHtml(): string {
+    const bodies = this.bodies
+      .map((item) => `<option value="${item.id}" ${item.id === this.commandBodyId ? "selected" : ""}>${item.name}</option>`)
+      .join("");
+    if (this.solidCommand === "boolean") {
+      const tools = this.commandToolIds
+        .map((id) => this.bodies.find((item) => item.id === id)?.name ?? id)
+        .join(", ") || "None";
+      return `
+        <p class="muted">Click a body to set the target, then click tool bodies.</p>
+        <label class="field"><span>Operation</span>
+          <select data-command-field="operation">
+            <option value="join" ${this.commandBooleanOp === "join" ? "selected" : ""}>Join</option>
+            <option value="cut" ${this.commandBooleanOp === "cut" ? "selected" : ""}>Cut</option>
+            <option value="intersect" ${this.commandBooleanOp === "intersect" ? "selected" : ""}>Intersect</option>
+          </select>
+        </label>
+        <div class="prop"><span>Target</span><strong>${this.bodies.find((item) => item.id === this.commandBodyId)?.name ?? "None"}</strong></div>
+        <div class="prop"><span>Tools</span><strong>${tools}</strong></div>
+        <label class="field check"><input data-command-field="keepTools" type="checkbox" ${this.commandKeepTools ? "checked" : ""} /> Keep tool bodies</label>
+        <div class="inspector-actions">
+          <button class="btn primary" data-action="apply-solid">Apply</button>
+          <button class="btn" data-action="cancel-solid">Cancel</button>
+        </div>
+      `;
+    }
+    const valueLabel =
+      this.solidCommand === "fillet" ? "Radius (mm)" : this.solidCommand === "chamfer" ? "Distance (mm)" : "Thickness (mm)";
+    const selection =
+      this.solidCommand === "shell"
+        ? this.commandClosedShell
+          ? "Closed shell"
+          : `${this.commandFaces.length} face${this.commandFaces.length === 1 ? "" : "s"}`
+        : this.commandAllEdges
+          ? "All edges"
+          : `${this.commandEdges.length} edge${this.commandEdges.length === 1 ? "" : "s"}`;
+    const extra =
+      this.solidCommand === "shell"
+        ? `<button class="btn ${this.commandClosedShell ? "active" : ""}" data-action="closed-shell">Closed shell</button>`
+        : `<button class="btn ${this.commandAllEdges ? "active" : ""}" data-action="select-all-edges">All edges</button>`;
+    return `
+      <label class="field"><span>Body</span><select data-command-field="body">${bodies}</select></label>
+      <label class="field"><span>${valueLabel}</span>
+        <input data-command-field="value" type="number" min="0.1" step="0.1" value="${this.commandValue}" />
+      </label>
+      <div class="prop"><span>Selection</span><strong>${selection}</strong></div>
+      ${extra}
+      <div class="inspector-actions">
+        <button class="btn primary" data-action="apply-solid">Apply</button>
+        <button class="btn" data-action="cancel-solid">Cancel</button>
+      </div>
+    `;
   }
 
   private setStatus(text: string): void {
